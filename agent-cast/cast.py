@@ -10,6 +10,7 @@
   cast.py member <名字> <接入方式> <启动命令...>  手动添加一个成员（接入方式：codex | claude | agy | zcode | openclaw | acp）
           [--model M] [--effort E] [--env-file F] [--family 厂商]（启动命令自带同名参数时，前面加 -- 隔开）
   cast.py run <场景> <目录> <任务，或写着任务的文件> [--to <成员>] [--me <成员>] [--resume <会话 ID>]
+          [--complexity simple|normal|complex] [--risk low|normal|high] [--dry-run]
           [--diff <基线|HEAD>] [--model M] [--effort E] [--allow-dirty] [--force] [--worktree]
 
 run 先打印对方的最终回答，再打印后续处理提示，最后一行是会话 ID；进度写进日志文件，路径输出到标准错误。
@@ -53,7 +54,7 @@ except ImportError:  # POSIX
 
 AgentKind = Literal["codex", "claude", "agy", "zcode", "openclaw", "acp"]
 AccessMode = Literal["read", "write"]
-EffortLevel = Literal["", "none", "low", "medium", "high", "xhigh", "max"]
+EffortLevel = Literal["", "none", "low", "medium", "high", "xhigh", "max", "ultra"]
 
 
 class AgentSpec(TypedDict, total=False):
@@ -95,13 +96,18 @@ class SceneOverride(TypedDict, total=False):
     set: dict[str, dict[str, str]]
 
 
-class Config(TypedDict):
+class OptionalConfig(TypedDict, total=False):
+    routing: dict[str, Any]
+
+
+class Config(OptionalConfig):
     members: dict[str, MemberConfig]
     tested: dict[str, TestResult]
     scenes: dict[str, SceneOverride]
 
 
 class RuntimeState(TypedDict):
+    selections: dict[str, dict[str, str]]
     rounds: dict[str, int]
     failed: dict[str, dict[str, Any]]
 
@@ -132,7 +138,7 @@ class CallResult(TypedDict, total=False):
     info: dict[str, list[Any]]
 
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONFIG = os.environ.get("AGENT_CAST_CONFIG") or os.path.expanduser("~/.config/agent-cast/config.json")
 MARK = "AGENT_CAST_ACTIVE"  # set for every dispatched agent, so one that finds this skill can't dispatch again
@@ -155,7 +161,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 AUTH_ERROR_RE = re.compile(r"login|sign.?in|登录|authenticat|unauthori[sz]ed|api.?key|not logged in", re.I)
 VALID_KINDS: tuple[str, ...] = ("codex", "claude", "agy", "zcode", "openclaw", "acp")
 VALID_ACCESS: tuple[str, ...] = ("read", "write")
-VALID_EFFORTS: tuple[str, ...] = ("", "none", "low", "medium", "high", "xhigh", "max")
+VALID_EFFORTS: tuple[str, ...] = ("", "none", "low", "medium", "high", "xhigh", "max", "ultra")
 SCENE_META_KEYS: frozenset[str] = frozenset(
     {"no", "name", "say", "gist", "when", "access", "effort", "prefer", "max_rounds", "exec", "diff", "task", "after"}
 )
@@ -263,11 +269,12 @@ def load_state() -> RuntimeState:
             if isinstance(raw, dict):
                 return {
                     "rounds": dict(raw.get("rounds") or {}),
+                    "selections": dict(raw.get("selections") or {}),
                     "failed": dict(raw.get("failed") or {}),
                 }
         except (OSError, ValueError):
             pass
-    return {"rounds": {}, "failed": {}}
+    return {"rounds": {}, "failed": {}, "selections": {}}
 
 
 def save_state(state: RuntimeState) -> None:
@@ -283,12 +290,14 @@ def note_failure(name: str, why: str) -> None:
         save_state(state)
 
 
-def note_success(name: str, session_key: str = "", round_no: int = 0) -> None:
+def note_success(name: str, session_key: str = "", round_no: int = 0, selection: Optional[dict[str, str]] = None) -> None:
     with state_lock():
         state = load_state()
         state["failed"].pop(name, None)
         if session_key:
             state["rounds"][session_key] = round_no
+            if selection:
+                state["selections"][session_key] = selection
         save_state(state)
 
 
@@ -383,7 +392,11 @@ def validate_config(raw: Any) -> Config:
     for name, m in members.items():
         if not isinstance(m, dict) or m.get("kind") not in VALID_KINDS or not isinstance(m.get("cmd"), list) or not m["cmd"]:
             raise Fail(f"配置文件中成员 {name} 定义不完整或 kind 非法", 1)
-    return {"members": members, "tested": tested, "scenes": scenes}
+    config: Config = {"members": members, "tested": tested, "scenes": scenes}
+    if "routing" in raw:
+        validate_routing(raw["routing"])
+        config["routing"] = raw["routing"]
+    return config
 
 
 def load(required: bool = True) -> Config:
@@ -686,7 +699,160 @@ def how(config: Config, scene: SceneSpec, name: str, once: Optional[dict[str, st
     member = config["members"][name]
     once = once or {}
     effort = once.get("effort") or own.get("effort") or member.get("effort") or ""
-    return once.get("model") or own.get("model") or member.get("model") or "", effort or scene["effort"], bool(effort)
+    model = once.get("model") or own.get("model") or member.get("model") or ""
+    if member["kind"] == "agy" and (suffix := AGY_SUFFIX.search(model)):
+        if not effort or (once.get("model") and not once.get("effort")):
+            effort = suffix.group(1)
+        model = agy_model(model, effort)
+    return model, effort or scene["effort"], bool(effort)
+
+
+AGY_SUFFIX = re.compile(r"-(none|low|medium|high|xhigh|max)$")
+LEVELS = {"simple": "medium", "normal": "high", "complex": "xhigh", "critical": "xhigh"}
+
+
+def agy_model(model: str, effort: str) -> str:
+    """A suffixed agy ID is one indivisible selector. Never send two conflicting selectors."""
+    return AGY_SUFFIX.sub("-" + effort, model) if effort else model
+
+
+def validate_routing(rules: Any) -> None:
+    def strings(items: Any) -> bool:
+        return isinstance(items, list) and all(isinstance(x, str) and x.strip() for x in items)
+
+    if (not isinstance(rules, dict) or not isinstance(rules.get("members"), dict)
+            or not isinstance(rules.get("defaults", {}), dict)
+            or not all(v in ("simple", "normal", "complex") for v in rules.get("defaults", {}).values())
+            or not all(strings(rules.get(k, [])) for k in ("complex", "high_risk"))):
+        raise Fail("routing 需要成员策略、合法场景默认档和关键词列表", 1)
+    for name, rule in rules["members"].items():
+        if (not isinstance(rule, dict) or not isinstance(rule.get("models"), dict)
+                or not all(k.split(".")[-1] in LEVELS and v and strings(v) for k, v in rule["models"].items())
+                or not isinstance(rule.get("efforts", {}), dict)
+                or not all(k in LEVELS and v and v in VALID_EFFORTS for k, v in rule.get("efforts", {}).items())
+                or not strings(rule.get("catalog", [])) or not isinstance(rule.get("pools", {}), dict)
+                or not all(k and isinstance(v, str) and v for k, v in rule.get("pools", {}).items())):
+            raise Fail(f"routing.members.{name} 的模型、档位或额度池格式错误", 1)
+
+
+def check_agy_access(detail: str) -> None:
+    if re.search(r"violation of Terms|PERMISSION_DENIED|(?:account|organization) (?:is )?(?:disabled|suspended)", detail, re.I):
+        hit = next((line for line in detail.splitlines() if "violation of Terms" in line or "PERMISSION_DENIED" in line), "")
+        raise Fail(f"Antigravity 账号已停用或访问被拒，停止派发，不要重试。{hit[:300]}")
+    if AUTH_ERROR_RE.search(detail) or re.search(r"\b401\b", detail):
+        raise Fail("Antigravity 登录状态异常，停止派发，请核实账号。")
+
+
+def task_level(rules: dict, scene: SceneSpec, task: str, extra: dict[str, str]) -> str:
+    # The lead knows the context. Only fill in missing axes from local hints, never scan the attached diff.
+    folded = task.casefold()
+
+    def matches(key: str) -> bool:
+        return any(term.casefold() in folded for term in rules.get(key, []))
+
+    level = extra.get("complexity") or ("complex" if matches("complex") else rules.get("defaults", {}).get(scene["id"], "normal"))
+    risk = extra.get("risk") or ("high" if matches("high_risk") else "low")
+    if level not in ("simple", "normal", "complex") or risk not in ("low", "normal", "high"):
+        raise Fail("请指定 --complexity simple|normal|complex 和 --risk low|normal|high", 1)
+    if risk == "high":
+        return "critical"
+    return "normal" if risk == "normal" and level == "simple" else level
+
+
+def route_options(config: Config, scene: SceneSpec, name: str, level: str, once: dict[str, str]) -> list[dict[str, str]]:
+    """Produce per-run overrides. An explicit model pins the family, an explicit effort pins the depth."""
+    policy = config.get("routing", {}).get("members", {}).get(name)
+    if not level or (policy is None and config.get("routing")):
+        return [once]
+    policy = policy or {}
+    member = config["members"][name]
+    saved = config["scenes"].get(scene["id"], {}).get("set", {}).get(name, {})
+    routes = policy.get("models", {})
+    models = routes.get(scene["id"] + "." + level, routes.get(level, []))
+    pinned = once.get("model") or saved.get("model")
+    desired = policy.get("efforts", {}).get(level, LEVELS[level])
+    effort = once.get("effort") or saved.get("effort") or member.get("effort") or desired
+    if pinned and (suffix := AGY_SUFFIX.search(pinned)) and member["kind"] == "agy" and not once.get("effort"):
+        if once.get("model") or not saved.get("effort"):
+            effort = suffix.group(1)
+    if level in ("complex", "critical") and not once.get("effort") and not once.get("model"):
+        effort = desired
+    candidates = [pinned] if pinned else models or [member.get("model", "")]
+    catalog = policy.get("catalog", [])
+    options_list = []
+    for model in candidates:
+        if member["kind"] == "agy" and model:
+            model = agy_model(model, effort)
+            if catalog and model not in catalog:
+                if AGY_SUFFIX.search(model) or model + "-" + effort not in catalog:
+                    continue
+                model += "-" + effort
+        options_list.append({"model": model, "effort": effort})
+    if not options_list:
+        raise Fail(f"{name} 的候选模型不支持 {effort}，请用 models {name} 核对可用档位。", 1)
+    return options_list
+
+
+def exhausted_pools(member: MemberConfig) -> set[str]:
+    """Read only the official usage table. Any exhausted window blocks the shared pool."""
+    cmd = [newest(member["cmd"][0]) or member["cmd"][0]] + member["cmd"][1:] + ["usage"]
+    try:
+        result = subprocess.run(_normalize_launch_cmd(cmd), env=environment(member), stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        say("未读到额度，沿用本地冷却记录。")
+        return set()
+    available = {}
+    if not result.returncode:
+        for line in _strip_ansi(result.stdout).splitlines():
+            fields = line.split("\t")
+            if len(fields) >= 3 and "remaining" in fields[1].lower() and re.fullmatch(r"\d+(?:\.\d+)?%", fields[2].strip()):
+                pool = fields[0].strip()
+                available[pool] = min(available.get(pool, 100), float(fields[2].strip()[:-1]))
+    if not available:
+        check_agy_access(result.stderr + "\n" + result.stdout)
+        say("未读到额度，沿用本地冷却记录。")
+    return {pool for pool, percent in available.items() if percent == 0}
+
+
+def quota_error(error: Fail) -> bool:
+    message = str(error)
+    if error.code != 2 or AUTH_ERROR_RE.search(message) or re.search(
+        r"PERMISSION_DENIED|violation of Terms|disabled|suspended|停用|拒绝访问|超时|没答完", message, re.I
+    ):
+        return False
+    return bool(re.search(
+        r"quota[ _-](?:has been )?(?:exhausted|exceeded|depleted)|exceeded (?:your |the )?(?:current )?quota|"
+        r"(?:usage|weekly|session|five.hour) limit (?:reached|exceeded)|hit your (?:usage )?limit|"
+        r"(?:额度|配额)(?:已)?(?:用完|耗尽|不足|超限)", message, re.I))
+
+
+def available_routes(config: Config, scene: SceneSpec, name: str, level: str, once: dict[str, str],
+                     state: RuntimeState) -> list[tuple[dict[str, str], str]]:
+    options_list = route_options(config, scene, name, level, once)
+    policy = config.get("routing", {}).get("members", {}).get(name, {})
+    pools = policy.get("pools", {})
+    member = config["members"][name]
+    if not pools or member["kind"] != "agy":
+        return [(options_list[0], "")]
+    empty = exhausted_pools(member)
+    choices = []
+    seen = set()
+    prefixes = sorted(pools, key=len, reverse=True)
+    for choice in options_list:
+        pool = next((pools[p] for p in prefixes if choice.get("model", "").startswith(p)), "")
+        if not pool:
+            choices.append((choice, ""))
+            continue
+        if pool in seen:
+            continue
+        seen.add(pool)
+        key = f"{name}/quota/{pool}"
+        if pool in empty or time.time() - state["failed"].get(key, {}).get("at", 0) < retry_cooldown_seconds():
+            say(f"跳过 {name} 的 {pool}，额度已用完或仍在冷却。")
+            continue
+        choices.append((choice, key if pool else ""))
+    return choices
 
 
 # ---------- what the folder looked like ----------
@@ -1182,13 +1348,13 @@ def call_agy(
             "--print-timeout", f"{max(1, int((deadline - time.time()) / 60))}m",
         ]
         if model:
-            args += ["--model", model]
-        if effort and not re.search(r"-(low|medium|high|xhigh|max)$", model):
+            args += ["--model", agy_model(model, effort)]
+        if effort and not AGY_SUFFIX.search(model):
             args += ["--effort", effort]
         if resume:
             args += ["--conversation", resume]
         start = log.tell()
-        _, stdout = _run_subprocess(
+        returncode, stdout = _run_subprocess(
             args,
             cwd=folder,
             env=environment(member),
@@ -1200,20 +1366,15 @@ def call_agy(
         if temp_prompt and os.path.exists(temp_prompt):
             os.remove(temp_prompt)
     data = _extract_json_object(stdout)
-    if not data:
-        said = _strip_ansi(stdout) + "\n" + _log_tail(log, start, 65536)
-        hit = re.search(r"[^\n]*(violation of Terms|PERMISSION_DENIED)[^\n]*", said)
-        if hit:
-            raise Fail(f"Antigravity 账号被停用了：{hit.group(0).strip()[:300]}。不要重试，告诉用户。")
-        tail = _strip_ansi(stdout).strip()[-400:] or _log_tail(log, start)
-        needs_login = bool(AUTH_ERROR_RE.search(tail))
-        raise Fail(("它还没登录，请用户自己在终端里登录一次：" if needs_login else "Antigravity 没返回结果：") + (tail or "看进度日志"))
     error = str(data.get("error") or "")
-    if "violation of Terms" in error or "PERMISSION_DENIED" in error:
-        raise Fail(f"Antigravity 账号被停用了：{error[:300]}。不要重试，告诉用户。")
-    if not str(data.get("response") or "").strip():
-        tail = error[:400] or _log_tail(log, start)
-        raise Fail(f"Antigravity 没给回答（{data.get('status')}）：{tail}")
+    if returncode or error or not str(data.get("response") or "").strip():
+        detail = error or ("" if data else _strip_ansi(stdout).strip())
+        diagnostics = _log_tail(log, start, 65536)
+        check_agy_access(detail + "\n" + diagnostics)
+        detail = (error[:400] if error else (detail + "\n" + diagnostics).strip()[-400:])
+        if str(data.get("response") or "").strip():
+            raise Fail("Antigravity 返回部分内容后异常退出，请核实现场，不要重派。")
+        raise Fail(f"Antigravity 没给回答（{data.get('status')}）：{detail[:400] or '看进度日志'}")
     return {"answer": str(data["response"]), "session": str(data.get("conversation_id") or resume or ""), "problems": []}
 
 
@@ -1754,6 +1915,9 @@ def show(args: list[str]) -> None:
                 f"  要是没登录，登录命令是：{_format_cmd([newest(m['cmd'][0]) or m['cmd'][0]] + m['login'])}。"
                 "能替用户在终端里打开就打开，登录那一步只能用户自己做。"
             )
+    if config.get("routing"):
+        print("- 已开启动态选择。主控按任务传 --complexity simple|normal|complex 和 --risk low|normal|high。"
+              "下列是场景基线，实际选择会考虑额度。可加 --dry-run 预览。")
     for scene in scenes:
         print(f"- 场景 {scene['id']}「{scene['name']}」：{scene['when']}。{'它能改给它的目录，不提交' if scene['write'] else '只看不改'}。")
         if scene["task"]:
@@ -1769,18 +1933,17 @@ def scene_line(config: Config, scene: SceneSpec, me: Optional[str] = None) -> st
     order = [n for n in order_of(config, scene, me=me) if n != me] or order_of(config, scene)
     if not order:
         return "  现在没有能用的成员。"
-    ways = {
-        n: ("用它自己的默认模型" if not model else f"用 {model}")
-        + (
-            "（深度在模型名里）"
-            if re.search(r"-(low|medium|high|xhigh|max)$", model)
-            else f"、深度 {effort}"
-            if effort
-            else "、深度也用它自己的默认"
-        )
-        for n in order
-        for model, effort, _ in [how(config, scene, n)]
-    }
+    level = task_level(config["routing"], scene, "", {}) if config.get("routing") else ""
+    ways = {}
+    for n in order:
+        try:
+            choice = route_options(config, scene, n, level, {})[0]
+            model, effort, _ = how(config, scene, n, choice)
+        except Fail as err:
+            ways[n] = f"配置待修正（{err}）"
+            continue
+        depth = "（深度在模型名里）" if AGY_SUFFIX.search(model) else f"、深度 {effort or '默认'}"
+        ways[n] = (f"用 {model}" if model else "用它自己的默认模型") + depth
     same = len(set(ways.values())) == 1
     return f"  找谁：{' → '.join(order)}。" + ("都" + ways[order[0]] if same else "；".join(f"{n} {way}" for n, way in ways.items()))
 
@@ -1837,6 +2000,9 @@ def set_scene(args: list[str]) -> None:
                 entry.pop("set", None)
         if not entry:
             config["scenes"].pop(scene["id"], None)
+        if config.get("routing") and "for" in extra:
+            level = task_level(config["routing"], scene, "", {})
+            route_options(config, scene, extra["for"], level, {})
         save(config)
     me = detect_me(config)
     suffix = "（已自动跳过你自己）" if me else "（调动时会自动跳过你自己）"
@@ -1981,11 +2147,12 @@ def test(args: list[str]) -> None:
 
 
 def run(args: list[str]) -> None:
-    switched = flags(args, "--allow-dirty", "--force", "--worktree")
-    extra = options(args, "--resume", "--to", "--me", "--diff", "--model", "--effort")
+    switched = flags(args, "--allow-dirty", "--force", "--worktree", "--dry-run")
+    extra = options(args, "--resume", "--to", "--me", "--diff", "--model", "--effort", "--complexity", "--risk")
     if len(args) != 3 or not os.path.isdir(args[1]) or not args[2].strip():
         raise Fail(
             "用法：run <场景> <目录> <任务，或写着任务的文件> [--to <成员>] [--me <你自己的成员名>] "
+            "[--complexity simple|normal|complex] [--risk low|normal|high] [--dry-run] "
             "[--resume <会话 ID>] [--diff <基线|HEAD>] [--model M] [--effort E] [--allow-dirty] [--force]",
             1,
         )
@@ -2021,6 +2188,8 @@ def run(args: list[str]) -> None:
         task = args[2]
     if not task.strip():
         raise Fail("任务内容为空，请写清要让对方做什么", 1)
+    adaptive = bool(config.get("routing")) or "complexity" in extra or "risk" in extra
+    level = task_level(config.get("routing", {}), scene, task, extra) if adaptive else ""
     order = order_of(config, scene, me=me)
     explicit_to = bool(extra.get("to"))
     name = extra.get("to") or told or next((n for n in order if n != me), None) or next(iter(order), None)
@@ -2032,9 +2201,7 @@ def run(args: list[str]) -> None:
         say("目前可用的只有你自己：它会另开一段全新对话来做，独立性不如换一个模型")
 
     fallbacks = [n for n in order if n != name and n != me]
-    if name not in config["tested"]:
-        say(f"首次使用 {name}，直接开始（按需验证，无需提前试跑）")
-    elif not usable(config, name, scene):
+    if not usable(config, name, scene):
         why = config["tested"][name].get("why") or "上次试跑未通过该场景所需检查"
         if "force" not in switched:
             alt = f"；当前可用的备选：{'、'.join(fallbacks)}" if fallbacks else ""
@@ -2047,6 +2214,15 @@ def run(args: list[str]) -> None:
     st = load_state()
     cooldown = retry_cooldown_seconds()
     recent_fail = st["failed"].get(name)
+    if (adaptive and not explicit_to and not resume and recent_fail and "force" not in switched
+            and 0 <= time.time() - recent_fail.get("at", 0) < cooldown
+            and quota_error(Fail(recent_fail.get("why", "")))):
+        spare = next((n for n in fallbacks if time.time() - st["failed"].get(n, {}).get("at", 0) >= cooldown), None)
+        if spare:
+            say(f"{name} 额度不足且仍在冷却，本次改用 {spare}。")
+            name = spare
+            fallbacks = fallbacks[fallbacks.index(spare) + 1:]
+            recent_fail = None
     if recent_fail and cooldown > 0 and "force" not in switched:
         elapsed = time.time() - float(recent_fail.get("at", 0))
         if 0 <= elapsed < cooldown:
@@ -2071,6 +2247,40 @@ def run(args: list[str]) -> None:
                 1,
             )
 
+    if resume and session_key in st["selections"] and "model" not in once:
+        previous = st["selections"][session_key]
+        once = {**previous, **once}
+        if level in ("complex", "critical") and "effort" not in extra and name in config.get("routing", {}).get("members", {}):
+            rule = config.get("routing", {}).get("members", {}).get(name, {})
+            target = rule.get("efforts", {}).get(level, LEVELS[level])
+            if once.get("effort") not in VALID_EFFORTS or VALID_EFFORTS.index(target) > VALID_EFFORTS.index(once["effort"]):
+                once["effort"] = target
+    candidates = [name] if explicit_to or resume else [name] + fallbacks
+    for candidate in candidates:
+        if candidate != name and time.time() - st["failed"].get(candidate, {}).get("at", 0) < cooldown:
+            continue
+        try:
+            choices = available_routes(config, scene, candidate, level, once, st)
+        except Fail as err:
+            if err.code == 2 and "dry_run" not in switched:
+                note_failure(candidate, str(err))
+            raise
+        if choices:
+            name = candidate
+            break
+    else:
+        raise Fail("候选模型的额度均不可用，未启动任务。")
+    fallbacks = [n for n in fallbacks if n != name]
+    once, pool_key = choices[0]
+    model, effort, _ = how(config, scene, name, once)
+    if level:
+        say(f"任务分级 {level}，选择 {name}，模型 {model or '默认'}，深度 {effort or '默认'}")
+    if "dry_run" in switched:
+        print(json.dumps({"level": level, "member": name, "model": model, "effort": effort}, ensure_ascii=False))
+        return
+
+    if name not in config["tested"]:
+        say(f"首次使用 {name}，直接开始（按需验证，无需提前试跑）")
     worktree: Optional[Worktree] = None
     if "worktree" in switched:
         if not scene["write"]:
@@ -2093,16 +2303,29 @@ def run(args: list[str]) -> None:
         if "diff" in extra or (scene["diff"] and not resume):
             diff_block, temp_diff_path = collect_diff(folder, task, extra.get("diff"))
         prompt = compose_prompt(scene, folder, task, resume=bool(resume), diff_block=diff_block)
-        model, effort, _ = how(config, scene, name, once)
         with tempfile.NamedTemporaryFile("w+", prefix=f"cast-{scene['id']}.", suffix=".log", delete=False, encoding="utf-8") as log:
             say(f"已交给 {name}（{scene['name']}，{'能改这个目录' if scene['write'] else '只看不改'}，模型 {model or '它的默认'}，深度 {effort or '默认'}），进度日志：{log.name}")
             started = time.time()
             member_started = True
             try:
-                got = call(config, name, scene, folder, prompt, scene["write"], resume or None, log, once)
+                try:
+                    got = call(config, name, scene, folder, prompt, scene["write"], resume or None, log, once)
+                except Fail as first_error:
+                    if (not pool_key or not quota_error(first_error) or len(choices) < 2 or resume or explicit_to
+                            or scene["write"] or scene["exec"] or not choices[1][1]
+                            or snapshot(folder) != (head_before, before)):
+                        raise
+                    note_failure(pool_key, "额度不足")
+                    once, pool_key = choices[1]
+                    model, effort, _ = how(config, scene, name, once)
+                    say(f"额度不足，只读评审改用另一额度池一次，模型 {model}，深度 {effort}")
+                    got = call(config, name, scene, folder, prompt, False, None, log, once)
             except Fail as err:
                 if err.code == 2:
-                    note_failure(name, str(err))
+                    if pool_key and quota_error(err):
+                        note_failure(pool_key, "额度不足")
+                    else:
+                        note_failure(name, str(err))
                     m_info = config["members"][name]
                     if AUTH_ERROR_RE.search(str(err)) and m_info.get("login"):
                         login_cmd = _format_cmd([newest(m_info["cmd"][0]) or m_info["cmd"][0]] + m_info["login"])
@@ -2113,6 +2336,8 @@ def run(args: list[str]) -> None:
                         say(f"不要对 {name} 连着重试；请告知用户失败原因并询问是否换人。")
                 if worktree:
                     say("没做完，但独立目录还在，可能有它做了一半的改动：" + worktree_report(worktree))
+                if not scene["write"] and snapshot(folder) != (head_before, before):
+                    raise Fail(f"{err}。只读任务失败且目录有改动，请先核实，不要重派。", 3)
                 raise
     except BaseException:
         if worktree and not member_started:  # nobody worked there yet: nothing to keep
@@ -2132,7 +2357,8 @@ def run(args: list[str]) -> None:
             say("没拿到回答，但独立目录还在：" + worktree_report(worktree))
         raise Fail("没拿到回答，原因看进度日志")
 
-    note_success(name, f"{name}:{got['session']}" if got["session"] else "", next_round)
+    note_success(name, f"{name}:{got['session']}" if got["session"] else "", next_round,
+                 {"model": model, "effort": effort} if model and name in config.get("routing", {}).get("members", {}) else None)
     if name not in config["tested"] or not config["tested"][name].get("answers"):
         with state_lock():
             latest_cfg = load()

@@ -679,6 +679,236 @@ class CliIntegrationTests(unittest.TestCase):
         drop = next(l for l in res.stdout.splitlines() if l.startswith("用完清理：")).split("：", 1)[1]
         subprocess.run(drop, shell=True, check=True)
 
+    def configure_routes(self):
+        agy = write_exec(self.root / "agy.py", r"""#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if args == ["usage"]:
+    print(os.environ.get("USAGE", "A\tWeekly Limit Remaining\t99%\t\nB\tDaily Limit Remaining\t50%\t"))
+    sys.exit(0)
+model = args[args.index("--model")+1]
+with open(os.environ["CALLS"],"a") as f:
+    f.write(model+"\n")
+if model.startswith("a-") and os.environ.get("ERROR"):
+    if os.environ["ERROR"] == "longstderr":
+        print("x"*3000 + " model quota exceeded", file=sys.stderr)
+        sys.exit(1)
+    if os.environ.get("TOUCH"):
+        with open("dirty", "w") as f:
+            f.write("edited")
+    print(json.dumps({"error":os.environ["ERROR"]}))
+else:
+    print(json.dumps({"response":model+" "+str("--effort" in args), "conversation_id":"xyz"}))
+""")
+        self.write_config({
+            "members": {"g": {"kind": "agy", "cmd": [sys.executable, agy], "short":"G"}},
+            "tested": {}, "scenes": {},
+            "routing": {
+                "high_risk": ["资金"], "complex": ["跨服务"],
+                "members": {"g": {
+                    "models": {"simple":["a-fast", "b-pro"], "normal":["a-main","b-pro"],
+                               "complex":["b-pro"], "critical":["b-safe"], "work.normal":["a-dev","b-pro"]},
+                    "catalog": ["a-fast-medium", "a-main-high", "a-dev-high", "b-pro-high",
+                                "b-pro-medium", "b-pro-xhigh", "b-safe-xhigh"],
+                    "pools":{"a-":"A", "b-":"B"}
+                }}
+            }
+        })
+        self.calls = self.root / "calls"
+        self.env = {"CALLS":str(self.calls)}
+
+    def test_routing_task_levels_precedence_and_preview(self):
+        self.configure_routes()
+        for task, flags, model in [
+            ("task", ["--complexity","simple","--risk","low"], "a-fast-medium"),
+            ("task", ["--complexity","simple","--risk","normal"], "a-main-high"),
+            ("跨服务", [], "b-pro-xhigh"), ("资金", ["--complexity","simple"], "b-safe-xhigh"),
+            ("task", ["--risk","high"], "b-safe-xhigh"),
+            ("task", ["--to","g","--model","b-pro-high","--effort","xhigh"], "b-pro-xhigh"),
+            ("task", ["--effort","xhigh"], "b-pro-xhigh"),
+        ]:
+            r = self.run_cast("run","ask",str(self.repo),task,"--dry-run",*flags,extra_env=self.env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(model, r.stdout)
+        self.assertFalse(self.calls.exists())
+        for flags in [["--complexity","typo"],["--risk","typo"],["--to","g","--model","a-main-high","--effort","xhigh"]]:
+            r = self.run_cast("run","ask",str(self.repo),"task",*flags,extra_env=self.env)
+            self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_agy_effort_reaches_command_even_without_routes(self):
+        self.configure_routes()
+        cfg = json.loads(self.cfg.read_text())
+        cfg.pop("routing")
+        cfg["members"]["g"]["model"] = "b-pro-high"
+        self.write_config(cfg)
+        r = self.run_cast("run","review",str(self.repo),"task","--effort","xhigh",extra_env=self.env)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn("b-pro-xhigh False",r.stdout)
+        self.assertIn("深度 xhigh",r.stderr)
+
+    def test_usage_any_exhausted_window_skips_pool_and_keeps_pins(self):
+        self.configure_routes()
+        self.env["USAGE"] = "A\tWeekly Limit Remaining\t87%\t\nA\tFive Hour Limit Remaining\t0%\t\nB\tWeekly Limit Remaining\t50%\t"
+        r = self.run_cast("run","work",str(self.repo),"task",extra_env=self.env)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.calls.read_text(),"b-pro-high\n")
+        r = self.run_cast("run","work",str(self.repo),"task","--to","g","--model","a-dev-high",extra_env=self.env)
+        self.assertEqual(r.returncode,2,r.stderr)
+        self.env["USAGE"] += "\nB\tWeekly Limit Remaining\t0%\t"
+        r = self.run_cast("run","work",str(self.repo),"task",extra_env=self.env)
+        self.assertEqual(r.returncode,2,r.stderr)
+        self.assertEqual(self.calls.read_text(),"b-pro-high\n")
+
+    def test_quota_failure_only_replays_clean_read_once_and_preserves_resume(self):
+        self.configure_routes()
+        self.env.update(ERROR="model quota exhausted", USAGE="unknown format")
+        r = self.run_cast("run","review",str(self.repo),"task",extra_env=self.env)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.calls.read_text(),"a-main-high\nb-pro-high\n")
+        r = self.run_cast("run","review",str(self.repo),"task","--resume","g:xyz",extra_env=self.env)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.calls.read_text().splitlines()[-1],"b-pro-high")
+        r = self.run_cast("run","work",str(self.repo),"task",extra_env=self.env)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.calls.read_text().splitlines()[-1],"b-pro-high")
+
+    def test_no_quota_replay_when_writing_or_execution_allowed(self):
+        for scene in ("work", "ask"):
+            self.configure_routes()
+            self.calls.unlink(missing_ok=True)
+            (self.cfg.parent/"state.json").unlink(missing_ok=True)
+            self.env["ERROR"] = "quota exceeded"
+            r = self.run_cast("run",scene,str(self.repo),"task",extra_env=self.env)
+            self.assertEqual(r.returncode,2,r.stderr)
+            self.assertEqual(len(self.calls.read_text().splitlines()),1,r.stderr)
+
+    def test_skip_empty_member_and_keep_explicit_member(self):
+        self.configure_routes()
+        cfg = json.loads(self.cfg.read_text())
+        cfg["members"]["spare"] = {"kind": "claude", "cmd": self.fake_claude_cmd}
+        cfg["routing"]["members"]["spare"] = {"models":{"critical":["strong"]}, "efforts":{"critical":"max"}}
+        self.write_config(cfg)
+        self.env["USAGE"] = "B\tWeekly Limit Remaining\t0.0%\t"
+        args = ["run", "review", str(self.repo), "task", "--risk", "high", "--dry-run"]
+        r = self.run_cast(*args, extra_env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"level":"critical", "member":"spare", "model":"strong", "effort":"max"})
+        r = self.run_cast(*args, "--to", "g", extra_env=self.env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_member_quota_cooldown_uses_spare_only_for_unpinned_tasks(self):
+        self.configure_routes()
+        cfg = json.loads(self.cfg.read_text())
+        cfg["members"]["spare"] = {"kind": "claude", "cmd": self.fake_claude_cmd}
+        self.write_config(cfg)
+        state = {"failed":{"g":{"at":cast.time.time(),"why":"usage limit reached"}}}
+        (self.cfg.parent/"state.json").write_text(json.dumps(state))
+        args = ["run","ask",str(self.repo),"task","--dry-run"]
+        r = self.run_cast(*args,extra_env=self.env)
+        self.assertEqual(json.loads(r.stdout)["member"],"spare")
+        for flags in (["--to","g"],["--resume","g:old"]):
+            r = self.run_cast(*args,*flags,extra_env=self.env)
+            self.assertEqual(r.returncode,2,r.stderr)
+
+    def test_usage_auth_denied_never_runs_task(self):
+        self.configure_routes()
+        for error in ("Login required", "401 Unauthorized", "PERMISSION_DENIED", "account suspended"):
+            (self.cfg.parent/"state.json").unlink(missing_ok=True)
+            self.env["USAGE"] = error
+            r = self.run_cast("run", "review", str(self.repo), "task", extra_env=self.env)
+            self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_routing_preserved_by_set_and_rejects_bad_policy(self):
+        self.configure_routes()
+        r = self.run_cast("set","review","--for","g","--model","b-pro-medium")
+        self.assertEqual(r.returncode,0,r.stderr)
+        cfg = json.loads(self.cfg.read_text())
+        self.assertIn("routing",cfg)
+        r = self.run_cast("run","review",str(self.repo),"task","--risk","high",extra_env=self.env)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.calls.read_text(),"b-pro-xhigh\n")
+        cfg["routing"]["members"]["g"]["models"]["critical"]="invalid"
+        self.write_config(cfg)
+        r = self.run_cast("show")
+        self.assertEqual(r.returncode,1,r.stderr)
+        self.assertIn("routing.members.g",r.stderr)
+
+    def test_review_no_replay_after_dirty_denied_or_pinned_failure(self):
+        for flags,error,touch in [
+            (["--to","g","--model","a-main-high"],"quota exceeded",""),
+            (["--resume","g:old"],"quota exceeded",""),
+            ([],"please logIn: quota exceeded",""), ([],"PERMISSION_DENIED quota exceeded",""),
+            ([],"429 rate limit",""), ([],"quota exceeded","1")]:
+            self.configure_routes()
+            self.calls.unlink(missing_ok=True)
+            (self.cfg.parent/"state.json").unlink(missing_ok=True)
+            self.env.update(ERROR=error,TOUCH=touch)
+            r = self.run_cast("run","review",str(self.repo),"task",*flags,extra_env=self.env)
+            self.assertEqual(r.returncode,3 if touch else 2,r.stderr)
+            self.assertEqual(len(self.calls.read_text().splitlines()),1,r.stderr)
+
+    def test_unconfigured_member_keeps_own_depth_and_scene_preference(self):
+        self.configure_routes()
+        cfg = json.loads(self.cfg.read_text())
+        cfg["members"]["other"] = {"kind":"claude","cmd":self.fake_claude_cmd,"effort":"low"}
+        self.write_config(cfg)
+        r = self.run_cast("run","review",str(self.repo),"task","--to","other","--dry-run")
+        self.assertEqual(json.loads(r.stdout)["effort"],"low")
+        cfg["members"]["other"].pop("effort")
+        scene = cast.scene_of("review")
+        choice = cast.route_options(cfg,scene,"other","normal",{})[0]
+        self.assertEqual(cast.how(cfg,scene,"other",choice),("", "high", False))
+
+    def test_invalid_saved_route_never_breaks_show_or_persists(self):
+        self.configure_routes()
+        original = self.cfg.read_bytes()
+        r = self.run_cast("set","review","--for","g","--effort","low")
+        self.assertEqual(r.returncode,1,r.stderr)
+        self.assertEqual(original,self.cfg.read_bytes())
+        cfg = json.loads(original)
+        cfg["scenes"] = {"review":{"set":{"g":{"model":"a-main-high","effort":"low"}}}}
+        self.write_config(cfg)
+        r = self.run_cast("show")
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn("配置待修正",r.stdout)
+
+    def test_long_stderr_and_preflight_with_login_banner(self):
+        self.configure_routes()
+        self.env.update(ERROR="longstderr",USAGE="authenticated login\nA\tWeekly Remaining\t90%\t")
+        r = self.run_cast("run","review",str(self.repo),"task",extra_env=self.env)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.calls.read_text(),"a-main-high\nb-pro-high\n")
+
+    def test_preflight_denial_cools_member_except_on_preview(self):
+        self.configure_routes()
+        self.env["USAGE"]="PERMISSION_DENIED"
+        args = ["run","review",str(self.repo),"task"]
+        r = self.run_cast(*args,"--dry-run",extra_env=self.env)
+        self.assertEqual(r.returncode,2,r.stderr)
+        self.assertFalse((self.cfg.parent/"state.json").exists())
+        r = self.run_cast(*args,extra_env=self.env)
+        self.assertEqual(r.returncode,2,r.stderr)
+        r = self.run_cast(*args,extra_env=self.env)
+        self.assertIn("拦住连续重试",r.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_longest_pool_prefix_and_resume_rejects_unsupported_upgrade(self):
+        self.configure_routes()
+        cfg=json.loads(self.cfg.read_text())
+        cfg["routing"]["members"]["g"]["pools"]["a-main"]="C"
+        self.write_config(cfg)
+        self.env["USAGE"]="A\tWeekly Remaining\t0%\t\nC\tWeekly Remaining\t50%\t"
+        r = self.run_cast("run","review",str(self.repo),"task",extra_env=self.env)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.calls.read_text(),"a-main-high\n")
+        r = self.run_cast("run","review",str(self.repo),"task","--resume","g:xyz","--risk","high",extra_env=self.env)
+        self.assertEqual(r.returncode,1,r.stderr)
+        self.assertIn("不支持 xhigh",r.stderr)
+        self.assertEqual(self.calls.read_text(),"a-main-high\n")
+
     def test_agy_reason_on_stderr_is_reported(self) -> None:
         agy = write_exec(self.root / "fake_agy.py", "#!/usr/bin/env python3\nimport sys\nprint('starting')\n"
                          "print('Error: disabled for violation of Terms of Service', file=sys.stderr)\nsys.exit(1)\n")

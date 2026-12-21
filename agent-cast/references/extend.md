@@ -71,6 +71,47 @@ after: 拿到回答后的处理方式 （可选：脚本会在结果末尾提示
 
 顺位、模型和深度都按“场景 + 成员”独立保存。只想临时改一次，调用 `cast.py run` 时带上 `--to <成员> --model M --effort E` 即可，不会改写保存的默认配置。
 
+### 按任务选择模型
+
+主控在派发时分别指定复杂度和风险。可以先预览，预览会读取已配置的官方额度信息，不发送任务或创建工作树。
+
+```bash
+cast.py run review . "检查本次修改" --complexity simple --risk high --dry-run
+```
+
+复杂度可选 `simple`、`normal`、`complex`，默认深度分别为 medium、high、xhigh。风险可选 `low`、`normal`、`high`。普通风险至少按 normal 处理，高风险直接使用 critical 档。配置了 routing 时只对 members 中列出的成员应用策略，其他成员保留原有设置。未启用策略且未传这两个参数时沿用原有配置。Antigravity 已带档位后缀的模型会按显式深度改写后缀。
+
+可在配置文件顶层加入 `routing`。下面的成员名和模型名仅作示例，使用前按本机 `models` 输出填写。
+
+```json
+{
+  "routing": {
+    "defaults": {"ask": "simple"},
+    "complex": ["跨服务"],
+    "high_risk": ["退款"],
+    "members": {
+      "sample": {
+        "models": {
+          "simple": ["a-fast", "b-pro"],
+          "normal": ["a-main", "b-pro"],
+          "work.normal": ["b-pro", "a-main"],
+          "complex": ["b-pro"],
+          "critical": ["b-pro"]
+        },
+        "efforts": {"critical": "xhigh"},
+        "catalog": ["a-fast-medium", "a-main-high", "b-pro-medium", "b-pro-high", "b-pro-xhigh"],
+        "pools": {"a-": "Pool A", "b-": "Pool B"}
+      }
+    }
+  }
+}
+```
+
+- 主控参数优先。缺省时只在任务正文匹配本地关键词，未命中按场景 defaults 或 normal 处理。模型按“场景.档位”再按档位查找。一次指定模型或场景固定模型会锁定候选。复杂和高风险任务按目标深度覆盖旧场景档位，用户本次明确指定的参数优先。
+- `catalog` 是 Antigravity 的完整可用型号清单。只会从中选取符合深度的候选。不同成员可以用 `efforts` 映射自己的深度名称。
+- `pools` 将型号前缀映射到 `agy usage` 第一列。任意剩余窗口为零就跳过全池，候选用尽再看下一成员。未配置、限时内读不到或无法解析时无法预判余额。检测到认证失败或账号停用时停止。点名成员不会换成员，续聊固定上次选用的模型。遇到固定模型不支持的升档会明确报错，请另起支持该档位的任务。
+- 运行中明确额度不足时按池记录冷却。只有禁止执行命令的只读任务、目录快照未变、没有点名或续聊时，才可改用不同池的候选再派一次。能改文件或执行命令的任务中断后应先核对现场。快照无法检测外部操作。
+
 ## 二次开发与改脚本本身
 
 遇到新问题时，优先把逻辑修进脚本并补一条用模拟助手跑的测试，而不是往说明文档里堆叮嘱。在仓库根目录跑通这两条检查即可：

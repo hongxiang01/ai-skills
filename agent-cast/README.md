@@ -61,6 +61,8 @@ mkdir -p ~/.gemini/config/skills && ln -sfn ~/.agents/skills/agent-cast ~/.gemin
 - “看看 Gemini 有哪些模型能选”
 - “帮我重置 agent-cast 的设置”
 
+可选用[按任务选择模型](references/extend.md)策略。主助手传入复杂度和风险后，脚本按本机配置选择模型与思考深度，派发前可检查 Antigravity 额度。
+
 **2. 自定义你自己的场景**
 
 内置了出方案、看方案、派活、审改动、随便问五个场景。你也可以在 `~/.config/agent-cast/scenes/` 下放一个自己的 Markdown 文件，比如加一个“审文案”或“查安全”的专属场景，以后升级 skill 也不会被覆盖。
