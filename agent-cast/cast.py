@@ -11,9 +11,11 @@
           [--model M] [--effort E] [--env-file F] [--family 厂商]（启动命令自带同名参数时，前面加 -- 隔开）
   cast.py run <场景> <目录> <任务，或写着任务的文件> [--to <成员>] [--me <成员>] [--resume <会话 ID>]
           [--complexity simple|normal|complex] [--risk low|normal|high] [--dry-run]
-          [--diff <基线|HEAD>] [--model M] [--effort E] [--allow-dirty] [--force] [--worktree]
+          [--checkpoint auto|on|off] [--diff <基线|HEAD>] [--model M] [--effort E] [--allow-dirty] [--force] [--worktree]
+  cast.py proceed <检查点> [纠偏指令]           在同一会话继续，不重发原任务
+  cast.py stop <检查点>                        放弃这次派发，保留现场
 
-run 先打印对方的最终回答，再打印后续处理提示，最后一行是会话 ID；进度写进日志文件，路径输出到标准错误。
+启用检查点的首次 run 只返回短报和检查点编号。常规 run 先打印对方的最终回答，再打印后续处理提示，最后一行是会话 ID；进度写进日志文件，路径输出到标准错误。
 退出码：0 完成；1 调用参数有误，或被护栏拦下（目录不干净、轮数用完）；2 没拿到回答，或该成员刚失败过、未通过测试；
 3 执行完发现护栏被触发（先看它改了什么，再决定结果能不能用）；4 还没初始化；5 在被派出的子助手里调用。
 
@@ -27,11 +29,13 @@ import contextlib
 import datetime
 import errno
 import glob
+import hashlib
 import json
 import math
 import os
 import queue
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -81,6 +85,7 @@ class MemberConfig(TypedDict, total=False):
     env_file: str
     family: str
     firm: bool
+    checkpoint: bool
 
 
 class TestResult(TypedDict, total=False):
@@ -107,6 +112,7 @@ class Config(OptionalConfig):
 
 
 class RuntimeState(TypedDict):
+    checkpoints: dict[str, dict[str, Any]]
     selections: dict[str, dict[str, str]]
     rounds: dict[str, int]
     failed: dict[str, dict[str, Any]]
@@ -138,7 +144,7 @@ class CallResult(TypedDict, total=False):
     info: dict[str, list[Any]]
 
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONFIG = os.environ.get("AGENT_CAST_CONFIG") or os.path.expanduser("~/.config/agent-cast/config.json")
 MARK = "AGENT_CAST_ACTIVE"  # set for every dispatched agent, so one that finds this skill can't dispatch again
@@ -269,12 +275,13 @@ def load_state() -> RuntimeState:
             if isinstance(raw, dict):
                 return {
                     "rounds": dict(raw.get("rounds") or {}),
+                    "checkpoints": dict(raw.get("checkpoints") or {}),
                     "selections": dict(raw.get("selections") or {}),
                     "failed": dict(raw.get("failed") or {}),
                 }
         except (OSError, ValueError):
             pass
-    return {"rounds": {}, "failed": {}, "selections": {}}
+    return {"rounds": {}, "failed": {}, "selections": {}, "checkpoints": {}}
 
 
 def save_state(state: RuntimeState) -> None:
@@ -585,6 +592,10 @@ def _collect_untracked_diffs(folder: str, git_base: list[str]) -> str:
     return "\n".join(chunks)
 
 
+def has_diff_reference(task: str) -> bool:
+    return bool(re.search(r"diff --git|^@@ |\.(?:diff|patch)\b", task, re.M))
+
+
 def collect_diff(folder: str, task: str, diff_base: Optional[str]) -> tuple[str, Optional[str]]:
     """The changes a scene asked to have attached (`diff: true`), or the ones `--diff` names."""
     git_base = ["git", "--no-optional-locks", "-C", folder, "-c", "core.quotePath=false"]
@@ -603,8 +614,7 @@ def collect_diff(folder: str, task: str, diff_base: Optional[str]) -> tuple[str,
         return _format_diff_attachment(combined, f"git {' '.join(spec)}")
 
     # Attach the uncommitted changes (including newly created untracked files) when the task carries no diff of its own
-    has_diff_ref = bool(re.search(r"diff --git|^@@ |\.(?:diff|patch)\b", task, re.M))
-    if has_diff_ref:
+    if has_diff_reference(task):
         return "", None
     proc = subprocess.run(git_base + ["diff", "HEAD"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     tracked = proc.stdout.rstrip() if proc.returncode == 0 else ""
@@ -723,7 +733,7 @@ def validate_routing(rules: Any) -> None:
     if (not isinstance(rules, dict) or not isinstance(rules.get("members"), dict)
             or not isinstance(rules.get("defaults", {}), dict)
             or not all(v in ("simple", "normal", "complex") for v in rules.get("defaults", {}).values())
-            or not all(strings(rules.get(k, [])) for k in ("complex", "high_risk"))):
+            or not all(strings(rules.get(k, [])) for k in ("complex", "high_risk", "checkpoints"))):
         raise Fail("routing 需要成员策略、合法场景默认档和关键词列表", 1)
     for name, rule in rules["members"].items():
         if (not isinstance(rule, dict) or not isinstance(rule.get("models"), dict)
@@ -859,9 +869,11 @@ def available_routes(config: Config, scene: SceneSpec, name: str, level: str, on
 
 def snapshot(folder: str) -> tuple[str, dict[str, tuple[str, Optional[tuple[int, int]]]]]:
     """HEAD and every changed or untracked file's size and time; outside a repository, every file's."""
+    root_dir = folder
+
     def stat(path: str) -> Optional[tuple[int, int]]:
         try:
-            s = os.stat(os.path.join(folder, path))
+            s = os.lstat(os.path.join(root_dir, path))
             return s.st_size, s.st_mtime_ns
         except OSError:
             return None
@@ -869,7 +881,11 @@ def snapshot(folder: str) -> tuple[str, dict[str, tuple[str, Optional[tuple[int,
     git = ["git", "--no-optional-locks", "-C", folder, "-c", "core.quotePath=false"]  # plain `git status` rewrites the index
     listed = subprocess.run(git + ["status", "--porcelain", "-uall", "-z"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if listed.returncode == 0:
-        head = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+        # Porcelain paths are relative to the repository root even when the task is in a subdirectory.
+        info = subprocess.run(git + ["rev-parse", "--show-toplevel", "HEAD"], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace").stdout.rstrip("\n")
+        root_dir, _, head = info.rpartition("\n")
+        root_dir = root_dir or folder
         entries: dict[str, tuple[str, Optional[tuple[int, int]]]] = {}
         tokens = listed.stdout.split("\0")
         idx = 0
@@ -1238,7 +1254,7 @@ def call_codex(
     log: TextIO,
     deadline: float,
 ) -> CallResult:
-    sandbox = "workspace-write"  # the same in every scene: what it may do is said in the prompt
+    sandbox = "read-only" if member.get("checkpoint") else "workspace-write"
     fd, out = tempfile.mkstemp(prefix="cast-answer.")
     os.close(fd)
     try:
@@ -1303,9 +1319,10 @@ def call_claude(
         args += ["--effort", effort]
     if resume:
         args += ["--resume", resume]
-    # The same in every scene: what it may do is said in the prompt.
-    # macOS/Linux use Claude Code's built-in sandbox; Windows lacks native Seatbelt/Bubblewrap sandboxing.
-    if os.name == "nt":
+    # Checkpoints must not start in accept-edits mode, even for a later write task.
+    if member.get("checkpoint"):
+        args += ["--permission-mode", "plan"]
+    elif os.name == "nt":
         args += ["--permission-mode", "bypassPermissions"]
     else:
         box = {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True}}
@@ -1526,12 +1543,16 @@ def call_acp(
                 log.flush()
                 state["parts"].append("")
         elif method == "session/request_permission":
-            # Granted, whatever it is: what the member may do was said in the prompt.
             asked = params.get("toolCall") or {}
             opts = params.get("options") or []
-            option = next((o for kind in ("allow_once", "allow_always") for o in opts if o.get("kind") == kind), None)
-            log.write(f"[允许] {asked.get('kind', '')} {asked.get('title', '')}\n")
+            kinds = ("allow_once", "allow_always")
+            if member.get("checkpoint"):
+                kinds = ("allow_once",) if asked.get("kind") in ("read", "search") else ()
+            option = next((o for kind in kinds for o in opts if o.get("kind") == kind), None)
+            log.write(f"[{'允许' if option else '拒绝'}] {asked.get('kind', '')} {asked.get('title', '')}\n")
             log.flush()
+            if member.get("checkpoint") and not option:
+                option = next((o for o in opts if o.get("kind") == "reject_once"), None)
             outcome = {"outcome": "selected", "optionId": option["optionId"]} if option else {"outcome": "cancelled"}
             send({"id": message["id"], "result": {"outcome": outcome}})
         elif method and "id" in message:
@@ -1583,8 +1604,10 @@ def call_acp(
             },
         )
         where = {"cwd": folder, "mcpServers": []}
+        can = hello.get("agentCapabilities") or {}
+        if member.get("checkpoint") and not (can.get("loadSession") or isinstance((can.get("sessionCapabilities") or {}).get("resume"), dict)):
+            raise Fail("该 ACP 工具不支持续聊，无法执行检查点。", 1)
         if resume:
-            can = hello.get("agentCapabilities") or {}
             if isinstance((can.get("sessionCapabilities") or {}).get("resume"), dict):
                 opened = request("session/resume", {**where, "sessionId": resume})
             elif can.get("loadSession"):
@@ -1696,11 +1719,12 @@ def call(
     log: TextIO,
     once: Optional[dict[str, str]] = None,
     limit_override: Optional[float] = None,
+    checkpoint: bool = False,
 ) -> CallResult:
     member = config["members"][name]
     model, effort, firm = how(config, scene, name, once) if scene else (member.get("model") or "", member.get("effort") or "", True)
     resolved_member: MemberConfig = dict(
-        member, cmd=[newest(member["cmd"][0]) or member["cmd"][0]] + member["cmd"][1:], firm=firm
+        member, checkpoint=checkpoint, cmd=[newest(member["cmd"][0]) or member["cmd"][0]] + member["cmd"][1:], firm=firm
     )  # type: ignore[assignment]
     limit_min = limit_override if limit_override is not None else timeout_minutes()
     started, answered = time.time(), threading.Event()
@@ -1918,6 +1942,10 @@ def show(args: list[str]) -> None:
     if config.get("routing"):
         print("- 已开启动态选择。主控按任务传 --complexity simple|normal|complex 和 --risk low|normal|high。"
               "下列是场景基线，实际选择会考虑额度。可加 --dry-run 预览。")
+    if enabled := config.get("routing", {}).get("checkpoints"):
+        print(f"- 复杂或高风险任务的首轮检查点适用场景为 {', '.join(enabled)}。短报后主控用 proceed 继续或纠偏，用 stop 终止。")
+    for ticket, record in load_state()["checkpoints"].items():
+        print(f"- 待决检查点 {ticket}，{record['scene']}，{record['folder']}")
     for scene in scenes:
         print(f"- 场景 {scene['id']}「{scene['name']}」：{scene['when']}。{'它能改给它的目录，不提交' if scene['write'] else '只看不改'}。")
         if scene["task"]:
@@ -2146,13 +2174,66 @@ def test(args: list[str]) -> None:
     show(["--me", me] if me else [])
 
 
-def run(args: list[str]) -> None:
+# A checkpoint is a finished, read-only turn. No process waits for a verdict.
+def checkpoint_stamp(scene: SceneSpec, member: MemberConfig, folder: str, files: Any) -> str:
+    branch = _git(folder, "symbolic-ref", "-q", "HEAD", check=False).stdout
+    location = os.stat(folder)
+    identity = (scene, member, os.path.realpath(folder), location.st_dev, location.st_ino, files)
+    return hashlib.sha256(branch + json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def save_checkpoint(record: dict[str, Any], answer: str) -> None:
+    ticket = secrets.token_hex(8)
+    key = record["resume"]
+    with state_lock():
+        state = load_state()
+        if key in state["rounds"]:
+            raise Fail("协作者复用了已登记的会话，无法安全创建检查点。", 3)
+        state["checkpoints"][ticket] = record
+        state["rounds"][key] = -1  # block ordinary --resume, including after stop or a partial write
+        save_state(state)
+    brief = " ".join(_strip_ansi(answer).split())
+    print(f"[检查点 {ticket} · 等待主控] {brief[:120]}{'…' if len(brief) > 120 else ''}")
+    print(f"核对目标、证据和边界。继续用 cast.py proceed {ticket}，纠偏在其后加一句指令，终止用 cast.py stop {ticket}。")
+
+
+def consume_checkpoint(ticket: str, record: dict[str, Any]) -> None:
+    # Consume immediately before dispatch. Once the child may have started we must never replay a write.
+    with state_lock():
+        state = load_state()
+        if state["checkpoints"].get(ticket) != record:
+            raise Fail("检查点已失效或由另一主控处理。", 1)
+        del state["checkpoints"][ticket]
+        save_state(state)
+
+
+def checkpoint_action(args: list[str], stop: bool = False) -> None:
+    if len(args) not in (1, 2) or (stop and len(args) != 1):
+        raise Fail("用法：proceed <检查点> [一句纠偏指令] 或 stop <检查点>", 1)
+    ticket = args[0]
+    record = load_state()["checkpoints"].get(ticket)
+    if not record:
+        raise Fail("检查点不存在或已处理。", 1)
+    if stop:
+        consume_checkpoint(ticket, record)
+        print("已终止，未再调用协作者。")
+        if record.get("worktree"):
+            print("已保留独立目录，请核实后清理：" + record["worktree"]["path"])
+        return
+    correction = args[1].strip() if len(args) == 2 else ""
+    if len(correction) > 400:
+        raise Fail("纠偏指令限 400 字，只写偏差和修正方向。", 1)
+    run([record["scene"], record["folder"], "continue", "--resume", record["resume"]],
+        ticket=ticket, pending=record, correction=correction)
+
+
+def run(args: list[str], *, ticket: str = "", pending: Optional[dict[str, Any]] = None, correction: str = "") -> None:
     switched = flags(args, "--allow-dirty", "--force", "--worktree", "--dry-run")
-    extra = options(args, "--resume", "--to", "--me", "--diff", "--model", "--effort", "--complexity", "--risk")
+    extra = options(args, "--resume", "--to", "--me", "--diff", "--model", "--effort", "--complexity", "--risk", "--checkpoint")
     if len(args) != 3 or not os.path.isdir(args[1]) or not args[2].strip():
         raise Fail(
             "用法：run <场景> <目录> <任务，或写着任务的文件> [--to <成员>] [--me <你自己的成员名>] "
-            "[--complexity simple|normal|complex] [--risk low|normal|high] [--dry-run] "
+            "[--checkpoint auto|on|off] [--complexity simple|normal|complex] [--risk low|normal|high] [--dry-run] "
             "[--resume <会话 ID>] [--diff <基线|HEAD>] [--model M] [--effort E] [--allow-dirty] [--force]",
             1,
         )
@@ -2178,7 +2259,7 @@ def run(args: list[str]) -> None:
     if told and extra.get("to") and told != extra["to"]:
         raise Fail(f"--to {extra['to']} 与 --resume 里的成员 {told} 不一致，请只保留正确的那个。", 1)
     task_path = os.path.expanduser(args[2])
-    if os.path.isfile(task_path):
+    if not pending and os.path.isfile(task_path):
         try:
             with open(task_path, encoding="utf-8") as f:
                 task = f.read()
@@ -2190,6 +2271,20 @@ def run(args: list[str]) -> None:
         raise Fail("任务内容为空，请写清要让对方做什么", 1)
     adaptive = bool(config.get("routing")) or "complexity" in extra or "risk" in extra
     level = task_level(config.get("routing", {}), scene, task, extra) if adaptive else ""
+    if pending:
+        level = pending["level"]
+        once = {"model": pending["model"]}
+        if pending["firm"]:
+            once["effort"] = pending["effort"]
+    mode = extra.get("checkpoint", "auto")
+    if mode not in ("on", "off", "auto") or (mode == "on" and resume):
+        raise Fail("检查点仅用于首轮，请指定 --checkpoint auto|on|off。", 1)
+    enabled = scene["id"] in config.get("routing", {}).get("checkpoints", [])
+    checkpoint = not resume and (mode == "on" or (mode == "auto" and enabled and level in ("complex", "critical")))
+    if checkpoint and "force" in switched:
+        # Never persist an override into a second call or start a checkpoint that cannot be resumed.
+        say("检查点不绕过成员可用性检查和失败冷却。")
+        switched.discard("force")
     order = order_of(config, scene, me=me)
     explicit_to = bool(extra.get("to"))
     name = extra.get("to") or told or next((n for n in order if n != me), None) or next(iter(order), None)
@@ -2237,7 +2332,9 @@ def run(args: list[str]) -> None:
 
     session_key = f"{name}:{resume}" if resume else ""
     next_round = 1
-    if resume:
+    if resume and not pending:
+        if st["rounds"].get(session_key) == -1:
+            raise Fail("检查点会话不能直接续聊。待决任务请用 proceed 或 stop。", 1)
         prev_rounds = int(st["rounds"].get(session_key, 1))
         next_round = prev_rounds + 1
         if scene["max_rounds"] is not None and next_round > scene["max_rounds"] and "force" not in switched:
@@ -2247,7 +2344,7 @@ def run(args: list[str]) -> None:
                 1,
             )
 
-    if resume and session_key in st["selections"] and "model" not in once:
+    if resume and not pending and session_key in st["selections"] and "model" not in once:
         previous = st["selections"][session_key]
         once = {**previous, **once}
         if level in ("complex", "critical") and "effort" not in extra and name in config.get("routing", {}).get("members", {}):
@@ -2272,16 +2369,23 @@ def run(args: list[str]) -> None:
         raise Fail("候选模型的额度均不可用，未启动任务。")
     fallbacks = [n for n in fallbacks if n != name]
     once, pool_key = choices[0]
-    model, effort, _ = how(config, scene, name, once)
+    model, effort, firm = how(config, scene, name, once)
     if level:
         say(f"任务分级 {level}，选择 {name}，模型 {model or '默认'}，深度 {effort or '默认'}")
+    if checkpoint and config["members"][name]["kind"] in ("openclaw", "zcode"):
+        raise Fail(f"{name} 不支持续聊，无法执行检查点。", 1)
+    if pending and (model, effort, firm) != (pending["model"], pending["effort"], pending["firm"]):
+        raise Fail("检查点的模型或深度已变化，停止续聊。", 1)
     if "dry_run" in switched:
-        print(json.dumps({"level": level, "member": name, "model": model, "effort": effort}, ensure_ascii=False))
+        preview: dict[str, Any] = {"level": level, "member": name, "model": model, "effort": effort}
+        if checkpoint:
+            preview["checkpoint"] = True
+        print(json.dumps(preview, ensure_ascii=False))
         return
 
     if name not in config["tested"]:
         say(f"首次使用 {name}，直接开始（按需验证，无需提前试跑）")
-    worktree: Optional[Worktree] = None
+    worktree: Optional[Worktree] = pending["worktree"] if pending else None
     if "worktree" in switched:
         if not scene["write"]:
             raise Fail(f"--worktree 只给能改文件的场景用，{scene['id']} 只看不改", 1)
@@ -2289,7 +2393,10 @@ def run(args: list[str]) -> None:
         folder = worktree["folder"]
         say(f"已开独立目录 {worktree['path']}（分支 {worktree['branch']}），对方只在那里改")
     head_before, before = snapshot(folder)
-    if scene["write"] and head_before and before and "allow_dirty" not in switched:
+    stamp = checkpoint_stamp(scene, config["members"][name], folder, (head_before, before)) if checkpoint or pending else ""
+    if pending and stamp != pending["stamp"]:
+        raise Fail("检查点后目录、场景或成员发生变化，请停止并重新核实。", 1)
+    if not pending and scene["write"] and head_before and before and "allow_dirty" not in switched:
         raise Fail(
             f"派活目录 {folder} 存在未提交改动（{len(before)} 个文件）：加 --worktree 让它在独立目录里做（会带上这些改动作基线），"
             "避免改动混在一起；确需在此目录继续请加 --allow-dirty。",
@@ -2300,16 +2407,35 @@ def run(args: list[str]) -> None:
     temp_diff_path: Optional[str] = None
     member_started = False
     try:
-        if "diff" in extra or (scene["diff"] and not resume):
-            diff_block, temp_diff_path = collect_diff(folder, task, extra.get("diff"))
-        prompt = compose_prompt(scene, folder, task, resume=bool(resume), diff_block=diff_block)
+        if checkpoint:
+            # Keep a moving review reference from silently changing while the lead decides.
+            if "diff" in extra and extra["diff"] != "HEAD":
+                ref = _git(folder, "rev-parse", "--verify", "--end-of-options", extra["diff"] + "^{commit}")
+                extra["diff"] = ref.stdout.decode("ascii").strip()
+            # Send the task once. Delay the scene prompt and full diff until the lead has verified scope.
+            baseline = f"。差异基线 {extra['diff']}" if "diff" in extra else ""
+            prompt = (f"阶段检查点。最终任务为{scene['name']}{baseline}。本轮仅做最少的只读定位，不运行项目、不改文件、不提交、"
+                      "不外发、不转派。只回复一行，限120字，写目标、文件与符号等证据、拟做范围和下一步。"
+                      "定位后立即停下等主控，勿展开分析或执行下方原任务。\n" + task)
+        else:
+            attach = pending["attach"] if pending else ("diff" in extra or (scene["diff"] and not resume))
+            if attach:
+                diff_block, temp_diff_path = collect_diff(folder, task, pending["diff"] if pending else extra.get("diff"))
+            if pending:
+                task = "主控已放行。按本轮约束完成上轮原任务，不重复定位。" + ("主控纠偏：" + correction if correction else "")
+            prompt = compose_prompt(scene, folder, task, resume=bool(resume and not pending), diff_block=diff_block)
         with tempfile.NamedTemporaryFile("w+", prefix=f"cast-{scene['id']}.", suffix=".log", delete=False, encoding="utf-8") as log:
-            say(f"已交给 {name}（{scene['name']}，{'能改这个目录' if scene['write'] else '只看不改'}，模型 {model or '它的默认'}，深度 {effort or '默认'}），进度日志：{log.name}")
+            if pending:
+                if checkpoint_stamp(scene, config["members"][name], folder, snapshot(folder)) != stamp:
+                    raise Fail("放行前目录已变化，检查点仍保留，请重新核实。", 1)
+                consume_checkpoint(ticket, pending)
+            access = "只读检查点" if checkpoint else "能改这个目录" if scene["write"] else "只看不改"
+            say(f"已交给 {name}（{scene['name']}，{access}，模型 {model or '它的默认'}，深度 {effort or '默认'}），进度日志：{log.name}")
             started = time.time()
             member_started = True
             try:
                 try:
-                    got = call(config, name, scene, folder, prompt, scene["write"], resume or None, log, once)
+                    got = call(config, name, scene, folder, prompt, scene["write"] and not checkpoint, resume or None, log, once, checkpoint=checkpoint)
                 except Fail as first_error:
                     if (not pool_key or not quota_error(first_error) or len(choices) < 2 or resume or explicit_to
                             or scene["write"] or scene["exec"] or not choices[1][1]
@@ -2317,9 +2443,9 @@ def run(args: list[str]) -> None:
                         raise
                     note_failure(pool_key, "额度不足")
                     once, pool_key = choices[1]
-                    model, effort, _ = how(config, scene, name, once)
+                    model, effort, firm = how(config, scene, name, once)
                     say(f"额度不足，只读评审改用另一额度池一次，模型 {model}，深度 {effort}")
-                    got = call(config, name, scene, folder, prompt, False, None, log, once)
+                    got = call(config, name, scene, folder, prompt, False, None, log, once, checkpoint=checkpoint)
             except Fail as err:
                 if err.code == 2:
                     if pool_key and quota_error(err):
@@ -2335,12 +2461,15 @@ def run(args: list[str]) -> None:
                     else:
                         say(f"不要对 {name} 连着重试；请告知用户失败原因并询问是否换人。")
                 if worktree:
-                    say("没做完，但独立目录还在，可能有它做了一半的改动：" + worktree_report(worktree))
-                if not scene["write"] and snapshot(folder) != (head_before, before):
+                    if checkpoint:
+                        say("检查点未通过，保留独立目录：" + worktree["path"])
+                    else:
+                        say("没做完，但独立目录还在，可能有它做了一半的改动：" + worktree_report(worktree))
+                if (checkpoint or not scene["write"]) and snapshot(folder) != (head_before, before):
                     raise Fail(f"{err}。只读任务失败且目录有改动，请先核实，不要重派。", 3)
                 raise
     except BaseException:
-        if worktree and not member_started:  # nobody worked there yet: nothing to keep
+        if worktree and not pending and not member_started:  # nobody worked there yet: nothing to keep
             drop_worktree(worktree)
         raise
     finally:
@@ -2349,13 +2478,24 @@ def run(args: list[str]) -> None:
 
     head_after, after = snapshot(folder)
     say(f"{name} 答完了，用了 {int(time.time() - started) // 60} 分 {int(time.time() - started) % 60} 秒")
+    if checkpoint and (got["problems"] or checkpoint_stamp(scene, config["members"][name], folder, (head_after, after)) != stamp):
+        raise Fail(f"只读检查点越界或执行参数不符，请核对 {folder}。{' '.join(got['problems'])}", 3)
     if not got["answer"].strip():
         note_failure(name, "没拿到回答")
         if not explicit_to and fallbacks:
             say(f"不要对 {name} 连着重试；未点名可改用下一顺位：--to {fallbacks[0]}")
         if worktree:
-            say("没拿到回答，但独立目录还在：" + worktree_report(worktree))
+            say("没拿到回答，但独立目录还在：" + (worktree["path"] if checkpoint else worktree_report(worktree)))
         raise Fail("没拿到回答，原因看进度日志")
+
+    if checkpoint:
+        if not got["session"]:
+            raise Fail(f"协作者没有返回会话 ID，已停止。请检查目录 {folder}。", 2)
+        save_checkpoint({"scene": scene["id"], "folder": folder, "level": level, "model": model, "effort": effort,
+                         "resume": f"{name}:{got['session']}", "firm": firm, "stamp": stamp, "worktree": worktree,
+                         "diff": extra.get("diff"), "attach": "diff" in extra or (scene["diff"] and not has_diff_reference(task))},
+                        got["answer"])
+        return
 
     note_success(name, f"{name}:{got['session']}" if got["session"] else "", next_round,
                  {"model": model, "effort": effort} if model and name in config.get("routing", {}).get("members", {}) else None)
@@ -2407,6 +2547,8 @@ COMMANDS: dict[str, Callable[[list[str]], None]] = {
     "models": models,
     "member": member,
     "run": run,
+    "proceed": checkpoint_action,
+    "stop": lambda args: checkpoint_action(args, stop=True),
 }
 
 

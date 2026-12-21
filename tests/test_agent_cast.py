@@ -27,6 +27,11 @@ import json, os, sys
 args = sys.argv[1:]
 prompt = sys.stdin.read()
 mode = os.environ.get("MOCK_MODE", "ok")
+if mode == "read_diff":
+    path = prompt.split("字符）：", 1)[1].strip()
+    with open(path, encoding="utf-8") as f:
+        print(json.dumps({"result": "DIFF_READ=" + str("x"*65000 in f.read()),"session_id":"sess-1"}))
+    sys.exit(0)
 if mode == "echo_prompt":
     resume_id = args[args.index("--resume") + 1] if "--resume" in args else ""
     print(json.dumps({"result": prompt, "session_id": resume_id or "sess-1"}, ensure_ascii=False))
@@ -400,6 +405,177 @@ class CliIntegrationTests(unittest.TestCase):
         state = json.loads((self.cfg.parent / "state.json").read_text(encoding="utf-8"))
         self.assertIn("a", state["failed"])  # b finishing later did not wipe it
         self.assertIn("b:s-slow", state["rounds"])
+
+    def checkpoint_config(self):
+        self.write_config({"members": {"m": {"kind":"claude", "cmd":self.fake_claude_cmd, "short":"M"}},
+                           "tested": {}, "scenes": {}, "routing":{
+                               "checkpoints":["work","review","plan"],
+                               "members":{"m":{"models":{"critical":["strong"],"complex":["large"]}}}}})
+        self.mock_echo = {"MOCK_MODE":"echo_prompt"}
+
+    def checkpoint_state(self):
+        return json.loads((self.cfg.parent/"state.json").read_text(encoding="utf-8"))
+
+    def start_checkpoint(self, scene="review", *flags):
+        self.checkpoint_config()
+        r = self.run_cast("run",scene,str(self.repo),"unique-original-task","--risk","high",*flags,
+                          extra_env=self.mock_echo)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn("等待主控",r.stdout)
+        self.assertNotIn("[接下来]",r.stdout)
+        self.assertLess(len(r.stdout),480)
+        state = self.checkpoint_state()
+        self.assertNotIn("unique-original-task",str(state))
+        ticket, = state["checkpoints"]
+        self.assertIn(ticket,r.stdout)
+        return ticket
+
+    def test_checkpoint_acp_scene_effort_remains_a_preference(self):
+        # This backend only offers low, while the review scene suggests high.
+        fake=FAKE_ACP_SCRIPT.replace('{"value": "low"}, {"value": "high"}','{"value": "low"}')
+        fake=fake.replace('"configOptions": []','"configOptions": [{"id":"effort","options":[{"value":"low"}]}]')
+        write_exec(Path(self.fake_acp),fake)
+        self.write_config({"members":{"m":{"kind":"acp","cmd":self.fake_acp_cmd,"short":"M"}},
+                           "tested":{}, "scenes":{}})
+        r=self.run_cast("run","review",str(self.repo),"hi","--checkpoint","on")
+        self.assertEqual(r.returncode,0,r.stderr)
+        ticket,=self.checkpoint_state()["checkpoints"]
+        r=self.run_cast("proceed",ticket)
+        self.assertEqual(r.returncode,0,r.stderr)
+
+    def test_checkpoint_does_not_override_cooldown(self):
+        self.checkpoint_config()
+        (self.cfg.parent/"state.json").write_text(json.dumps({"failed":{"m":{"at":cast.time.time(),"why":"failure"}}}))
+        r=self.run_cast("run","review",str(self.repo),"hi","--risk","high","--force",extra_env=self.mock_echo)
+        self.assertEqual(r.returncode,2,r.stderr)
+        self.assertNotIn("等待主控",r.stdout)
+
+    def test_checkpoint_dirty_empty_answer_trips_guard(self):
+        self.checkpoint_config()
+        write_exec(Path(self.fake_claude),FAKE_CLAUDE_SCRIPT.replace('"result": "好了"', '"result": ""'))
+        r=self.run_cast("run","work",str(self.repo),"task","--risk","high",extra_env={"MOCK_MODE":"write_always"})
+        self.assertEqual(r.returncode,3,r.stderr)
+        self.assertNotIn("proceed",r.stdout)
+
+    def test_checkpoint_acp_rejects_exec_and_non_read_permissions(self):
+        self.write_config({"members":{"m":{"kind":"acp","cmd":self.fake_acp_cmd,"short":"M"}},
+                           "tested":{}, "scenes":{}})
+        r=self.run_cast("run","work",str(self.repo),"hi","--checkpoint","on")
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn("asked=deny,deny",r.stdout)
+
+    def test_checkpoint_competing_verdicts_only_one_can_claim(self):
+        ticket=self.start_checkpoint("plan")
+        env=dict(os.environ, AGENT_CAST_CONFIG=str(self.cfg), MOCK_MODE="echo_prompt")
+        cmd=[sys.executable,str(CAST_PY),"proceed",ticket]
+        first=subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        second=subprocess.run(cmd,env=env,capture_output=True)
+        first.communicate(timeout=15)
+        self.assertEqual(sorted([first.returncode,second.returncode]),[0,1])
+
+    def test_checkpoint_large_diff_available_only_during_main_review(self):
+        (self.repo/"hello.txt").write_text("x"*65000)
+        ticket=self.start_checkpoint()
+        r=self.run_cast("proceed",ticket,extra_env={"MOCK_MODE":"read_diff"})
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn("DIFF_READ=True",r.stdout)
+
+    def test_checkpoint_scope_and_no_extra_calls_by_default(self):
+        self.checkpoint_config()
+        for scene, flags, expected in [
+            ("work",["--complexity","simple"],False), ("review",["--risk","normal"],False),
+            ("plan",["--complexity","complex"],True), ("review",["--risk","high"],True),
+            ("ask",["--risk","high"],False), ("plan",["--risk","high","--checkpoint","off"],False),
+            ("ask",["--checkpoint","on"],True), ("review",["--risk","high","--resume","m:old"],False)]:
+            r=self.run_cast("run",scene,str(self.repo),"hi","--dry-run",*flags)
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertEqual(json.loads(r.stdout).get("checkpoint",False),expected)
+        self.assertFalse((self.cfg.parent/"state.json").exists())
+        r=self.run_cast("run","review",str(self.repo),"hi","--complexity","normal",extra_env=self.mock_echo)
+        self.assertIn(cast.scene_of("review")["first"],r.stdout)
+        self.assertNotIn("等待主控",r.stdout)
+
+    def test_checkpoint_correct_then_review_round_two_no_duplicate_payload(self):
+        (self.repo/"hello.txt").write_text("unique-diff\n")
+        ticket=self.start_checkpoint()
+        for command in (["run","work",str(self.repo),"bypass","--resume","m:sess-1","--force"],
+                        ["proceed",ticket,"x"*401]):
+            self.assertEqual(self.run_cast(*command).returncode,1)
+        correction = self.root/"correction.txt"
+        correction.write_text("must-not-dereference")
+        r=self.run_cast("proceed",ticket,str(correction),extra_env=self.mock_echo)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn(str(correction),r.stdout)
+        self.assertNotIn("must-not-dereference",r.stdout)
+        self.assertIn("strong",r.stderr)
+        self.assertIn("unique-diff",r.stdout)
+        self.assertNotIn("unique-original-task",r.stdout)
+        self.assertIn(cast.scene_of("review")["first"],r.stdout)
+        self.assertNotIn(cast.scene_of("review")["again"],r.stdout)
+        self.assertEqual(self.checkpoint_state()["rounds"]["m:sess-1"],1)
+        self.assertEqual(self.run_cast("proceed",ticket).returncode,1)
+        r=self.run_cast("run","review",str(self.repo),"fix","--resume","m:sess-1",extra_env=self.mock_echo)
+        self.assertIn(cast.scene_of("review")["again"],r.stdout)
+        self.assertEqual(self.checkpoint_state()["rounds"]["m:sess-1"],2)
+
+    def test_checkpoint_stop_and_changed_workspace(self):
+        ticket=self.start_checkpoint("plan")
+        (self.repo/"hello.txt").write_text("changed")
+        r=self.run_cast("proceed",ticket,extra_env={"MOCK_MODE":"write_always"})
+        self.assertNotEqual(r.returncode,0)
+        self.assertFalse((self.repo/"probe.txt").exists())
+        self.assertEqual(self.run_cast("stop",ticket).returncode,0)
+        self.assertEqual(self.run_cast("proceed",ticket).returncode,1)
+        self.assertEqual(self.run_cast("run","work",str(self.repo),"oops","--resume","m:sess-1","--allow-dirty").returncode,1)
+        self.assertEqual(self.checkpoint_state()["checkpoints"],{})
+
+    def test_checkpoint_subdirectory_rechecks_existing_dirty_file(self):
+        self.checkpoint_config()
+        sub=self.repo/"sub"
+        sub.mkdir()
+        f=sub/"pending"
+        f.write_text("draft")
+        r=self.run_cast("run","plan",str(sub),"hi","--checkpoint","on",extra_env=self.mock_echo)
+        self.assertEqual(r.returncode,0,r.stderr)
+        ticket,=self.checkpoint_state()["checkpoints"]
+        f.write_text("draft changed while paused")
+        r=self.run_cast("proceed",ticket,extra_env={"MOCK_MODE":"write_always"})
+        self.assertEqual(r.returncode,1,r.stderr)
+        self.assertFalse((sub/"probe.txt").exists())
+
+    def test_checkpoint_non_resumable_and_invalid_diff_fail_before_dispatch(self):
+        self.checkpoint_config()
+        env={"MOCK_MODE":"write_always"}
+        r=self.run_cast("run","review",str(self.repo),"task","--risk","high","--diff","missing-base",extra_env=env)
+        self.assertEqual(r.returncode,1,r.stderr)
+        cfg=json.loads(self.cfg.read_text())
+        cfg["members"]["m"]["kind"]="openclaw"
+        self.write_config(cfg)
+        r=self.run_cast("run","review",str(self.repo),"task","--risk","high",extra_env=env)
+        self.assertEqual(r.returncode,1,r.stderr)
+        self.assertFalse((self.repo/"probe.txt").exists())
+
+    def test_checkpoint_dirty_first_phase_no_approval(self):
+        self.checkpoint_config()
+        r=self.run_cast("run","work",str(self.repo),"hi","--risk","high",extra_env={"MOCK_MODE":"write_always"})
+        self.assertEqual(r.returncode,3,r.stderr)
+        self.assertNotIn("proceed",r.stdout)
+        self.assertTrue((self.repo/"probe.txt").exists())
+
+    def test_checkpoint_original_worktree_and_single_use(self):
+        ticket=self.start_checkpoint("work","--worktree")
+        wt=self.checkpoint_state()["checkpoints"][ticket]["worktree"]
+        folder=Path(wt["folder"])
+        try:
+            self.assertFalse((folder/"feature.txt").exists())
+            r=self.run_cast("proceed",ticket,"only change feature",extra_env={"MOCK_MODE":"write_feature"})
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertTrue((folder/"feature.txt").exists())
+            self.assertFalse((self.repo/"feature.txt").exists())
+            self.assertIn("合回来",r.stdout)
+            self.assertEqual(self.run_cast("proceed",ticket).returncode,1)
+        finally:
+            cast.drop_worktree(wt)
 
     def test_max_rounds_delivers_resume_prompt_and_blocks_third_round(self) -> None:
         self.write_config({

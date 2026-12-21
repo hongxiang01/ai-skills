@@ -22,7 +22,7 @@ SECRET_RE = re.compile(
 )
 KNOWN_FLAGS = {
     "--me", "--to", "--resume", "--first", "--order", "--for", "--model", "--effort",
-    "--env-file", "--family", "--complexity", "--risk", "--dry-run", "--allow-dirty", "--force", "--worktree", "--diff",
+    "--env-file", "--family", "--complexity", "--checkpoint", "--risk", "--dry-run", "--allow-dirty", "--force", "--worktree", "--diff",
     "--acp", "--output-format", "--print-timeout", "--conversation", "--settings",
     "--permission-mode", "--skip-git-repo-check",
     "--no-optional-locks", "--porcelain", "--no-pager", "--depth",
