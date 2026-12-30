@@ -789,6 +789,47 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(self.cfg.read_text(encoding="utf-8"))["members"]["claude-glm"]["family"], "zhipu")
         self.assertEqual(self.run_cast("member", "x", "claude", sys.executable, "--family", "Bad Name").returncode, 1)
 
+    def test_agy_trust_only_fresh_matching_prompt(self):
+        path = str(self.repo.resolve())
+        screen = ["Accessing workspace:", path, "Do you trust the contents of this project?",
+                  "Antigravity CLI requires permission to read, edit, and execute files here.",
+                  "> Yes, I trust this folder", "No, exit", "↑/↓ Navigate · enter Confirm"]
+        def ok(out):
+            return subprocess.CompletedProcess([], 0, out)
+        receipt = ok(f'✅ Herdr chat started: hc:t3 [agy] in "repo"\nFolder: {path}')
+        attach = ok("Attached #12 Antigravity — Antigravity (herdr:hc:t3)")
+        answer = ok("✅ Answered hc:t3: Yes, I trust this folder")
+        ready = ok("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)")
+        prompt = ok("\n".join(screen))
+        wt = dict(path=path, folder=path, branch="cast/work", base="abc")
+        with patch.object(cast.subprocess, "run") as run, patch.object(cast.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            for sequence, count in (([prompt, answer, prompt, ready], 1), ([ready], 0)):
+                run.reset_mock()
+                run.side_effect = [receipt, attach, *sequence, ok("Sent to 12.")]
+                cast.alma_dispatch(wt, "agy", "a-high", "high", "中文任务")
+                calls = run.call_args_list
+                self.assertEqual(calls[0].kwargs["input"], "")
+                self.assertNotIn("--effort", calls[0].args[0])
+                self.assertEqual(sum("answer" in c.args[0] for c in calls), count)
+                self.assertEqual([c.kwargs["input"] for c in calls if c.kwargs["input"]], ["中文任务"])
+                self.assertEqual(calls[-1].args[0], ["alma","lead","send","12","--file","-"])
+            for index, value in ((1, path+"-other"), (2, "Run command?"), (4, "Yes, always"), (5, "Yes")):
+                lines = screen.copy()
+                lines[index] = value
+                run.reset_mock()
+                run.side_effect = [receipt, attach, ok("\n".join(lines))]
+                with self.assertRaises(cast.Fail):
+                    cast.alma_dispatch(wt, "agy", "a-high", "high", "task")
+                self.assertEqual(run.call_count, 3)
+            for responses in ([ok("unexpected")], [receipt, ok("Attached #12 other — Antigravity (herdr:hc:t4)")],
+                              [receipt, attach, prompt, ok("unknown")],
+                              [receipt, attach, ready, subprocess.TimeoutExpired("alma", 30)]):
+                run.reset_mock()
+                run.side_effect = responses
+                with self.assertRaises(cast.Fail):
+                    cast.alma_dispatch(wt, "agy", "a-high", "high", "task")
+                self.assertEqual(run.call_count, len(responses))
+
     def test_alma_dispatch_ack_and_uncertain_delivery(self):
         wt = dict(path="project", folder="project/sub", branch="cast/work", base="abc")
         with patch.object(cast.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()) as out:
@@ -804,7 +845,7 @@ class CliIntegrationTests(unittest.TestCase):
                 run.reset_mock()
                 run.side_effect = [response]
                 with self.assertRaisesRegex(cast.Fail, "勿重派"):
-                    cast.alma_dispatch(wt, "agy", "a-high", "high", "task")
+                    cast.alma_dispatch(wt, "codex", "a-high", "", "task")
                 run.assert_called_once()
                 self.assertNotIn("--effort", run.call_args.args[0])
 

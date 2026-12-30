@@ -145,7 +145,7 @@ class CallResult(TypedDict, total=False):
     info: dict[str, list[Any]]
 
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONFIG = os.environ.get("AGENT_CAST_CONFIG") or os.path.expanduser("~/.config/agent-cast/config.json")
 MARK = "AGENT_CAST_ACTIVE"  # set for every dispatched agent, so one that finds this skill can't dispatch again
@@ -2241,24 +2241,72 @@ def checkpoint_action(args: list[str], stop: bool = False) -> None:
         ticket=ticket, pending=record, correction=correction)
 
 
+def dispatch_agy_workspace(args: list[str], folder: str, prompt: str) -> str:
+    """Open empty: a first prompt sent during AGY's trust screen can be lost."""
+    def alma(*parts: str, text: str = "", timeout: int = 5) -> str:
+        return subprocess.run(["alma", *parts], input=text, capture_output=True, encoding="utf-8",
+                              timeout=timeout, check=True).stdout
+
+    receipt = alma("herdr", "new", *args, "--title", "agent-cast work", timeout=30)
+    match = re.match(r"✅ Herdr chat started: (hc:t[0-9]+|w[0-9]+:p[0-9]+) \[agy\] ", receipt)
+    if not match or f"Folder: {folder}" not in receipt.splitlines():
+        raise Fail("未识别本机 AGY 终端，请检查 alma herdr chats。未发任务。", 2)
+    pane = match[1]
+    print(receipt.splitlines()[0], flush=True)
+    attached = alma("lead", "attach", f"herdr:{pane}")
+    match = re.fullmatch(rf"Attached #([1-9][0-9]*) .+ — Antigravity \(herdr:{pane}\)", attached.strip())
+    if not match:
+        raise Fail("未确认绑定到本机 AGY，未发任务。请查 alma lead status。", 2)
+    n = match[1]
+    expected = ["Accessing workspace:", folder, "Do you trust the contents of this project?",
+                "Antigravity CLI requires permission to read, edit, and execute files here.",
+                "> Yes, I trust this folder", "No, exit", "↑/↓ Navigate · enter Confirm"]
+    deadline = time.monotonic() + 15
+    answered = False
+    while time.monotonic() < deadline:
+        screen = alma("herdr", "read", "--pane", pane, "--lines", "24")
+        lines = [line.strip() for line in screen.splitlines() if line.strip()]
+        if lines and re.fullmatch(r"auto · [^·]+ · [a-z]+", lines[-1]):
+            lines.pop()
+        if lines and lines[0].startswith(f"✅ Herdr chat: {pane} [agy] "):
+            lines.pop(0)
+        if lines == expected and not answered and os.path.isdir(folder) and os.path.realpath(folder) == folder:
+            answered = True
+            reply = alma("herdr", "answer", "--pane", pane, "--option", "1")
+            if reply.strip() != f"✅ Answered {pane}: Yes, I trust this folder":
+                break
+            say(f"#{n} 已确认本次工作树目录。")
+        elif any(line.startswith("> Auto mode: edits & safe commands auto-approved") for line in lines) and not any(
+                "trust" in line.lower() or "enter Confirm" in line for line in lines):
+            alma("lead", "send", n, "--file", "-", text=prompt, timeout=30)
+            return n
+        elif any("enter Confirm" in line for line in lines) and lines != expected:
+            break
+        time.sleep(0.4)
+    raise Fail(f"#{n} 未确认 AGY 就绪，未发任务，请检查终端。", 2)
+
+
 def alma_dispatch(wt: Worktree, agent: str, model: str, effort: str, prompt: str) -> None:
     # A failed acknowledgement can still mean a live worker. Never replay or remove its checkout.
-    cmd = ["alma", "lead", "spawn", "--agent", agent, "--cwd", wt["folder"], "--new-workspace"]
+    cmd = ["--agent", agent, "--cwd", wt["folder"], "--new-workspace"]
     if model:
         cmd += ["--model", agy_model(model, effort) if agent == "agy" else model]
     if effort and not (agent == "agy" and AGY_SUFFIX.search(model)):
         cmd += ["--effort", effort]
     say(f"独立目录 {wt['path']}，基线 {wt['base']}。中断后先查 alma lead status，勿重复派发或清理。")
     try:
-        result = subprocess.run(cmd + ["agent-cast work", "--file", "-"], input=prompt,
-                                capture_output=True, encoding="utf-8", errors="replace", timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as err:
+        if agent == "agy":
+            n = dispatch_agy_workspace(cmd, wt["folder"], prompt)
+        else:
+            result = subprocess.run(["alma", "lead", "spawn", *cmd, "agent-cast work", "--file", "-"], input=prompt,
+                                    capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=True)
+            match = re.search(r"^Started #([1-9][0-9]*) ", result.stdout, re.M)
+            if not match or result.returncode:
+                raise Fail("未确认 Alma 是否接单，请查 alma lead status，勿重派。", 2)
+            n = match[1]
+    except (OSError, subprocess.SubprocessError, UnicodeError) as err:
         raise Fail("未确认 Alma 是否接单，请查 alma lead status，勿重派。", 2) from err
-    match = re.search(r"^Started #([1-9][0-9]*) ", result.stdout, re.M)
-    if result.returncode or not match:
-        raise Fail("未确认 Alma 是否接单，请查 alma lead status，勿重派。", 2)
-    n = match[1]
-    print(f"已派发，尚未完成。用 alma lead wait {n} 等待，alma lead read {n} 核对结果。")
+    print(f"已派发，尚未完成。用 alma lead wait {n} 等待，alma lead read {n} 核对结果。", flush=True)
     print(f"同一任务追加指令用 alma lead send {n} --file -。")
     print(f"独立目录 {wt['path']}，分支 {wt['branch']}，基线 {wt['base']}。检查提交、差异及新文件并重跑验证后再合入。")
 
