@@ -112,7 +112,6 @@ class Config(OptionalConfig):
 
 
 class RuntimeState(TypedDict):
-    quota_ok: dict[str, dict[str, Any]]
     checkpoints: dict[str, dict[str, Any]]
     selections: dict[str, dict[str, str]]
     rounds: dict[str, int]
@@ -145,7 +144,7 @@ class CallResult(TypedDict, total=False):
     info: dict[str, list[Any]]
 
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONFIG = os.environ.get("AGENT_CAST_CONFIG") or os.path.expanduser("~/.config/agent-cast/config.json")
 MARK = "AGENT_CAST_ACTIVE"  # set for every dispatched agent, so one that finds this skill can't dispatch again
@@ -275,7 +274,6 @@ def load_state() -> RuntimeState:
                 raw = json.load(f)
             if isinstance(raw, dict):
                 return {
-                    "quota_ok": dict(raw.get("quota_ok") or {}),
                     "rounds": dict(raw.get("rounds") or {}),
                     "checkpoints": dict(raw.get("checkpoints") or {}),
                     "selections": dict(raw.get("selections") or {}),
@@ -283,7 +281,7 @@ def load_state() -> RuntimeState:
                 }
         except (OSError, ValueError):
             pass
-    return {"quota_ok": {}, "rounds": {}, "failed": {}, "selections": {}, "checkpoints": {}}
+    return {"rounds": {}, "failed": {}, "selections": {}, "checkpoints": {}}
 
 
 def save_state(state: RuntimeState) -> None:
@@ -295,7 +293,6 @@ def note_failure(name: str, why: str) -> None:
     as it is on disk now, not onto the copy this run read when it started, or the later one wipes the earlier one's."""
     with state_lock():
         state = load_state()
-        state["quota_ok"].pop(name.split("/quota/", 1)[0], None)
         state["failed"][name] = {"at": time.time(), "why": why[:200]}
         save_state(state)
 
@@ -816,19 +813,9 @@ def timed(stage: str) -> Iterator[None]:
 
 
 @timed("额度查询")
-def exhausted_pools(member: MemberConfig, name: str, pools: set[str], state: RuntimeState,
-                    preview: bool) -> set[str]:
+def exhausted_pools(member: MemberConfig) -> set[str]:
     """Read only the official usage table. Any exhausted window blocks the shared pool."""
     cmd = [newest(member["cmd"][0]) or member["cmd"][0]] + member["cmd"][1:] + ["usage"]
-    key = hashlib.sha256(json.dumps([member, sorted(pools)], sort_keys=True).encode()).hexdigest()
-    cached = state["quota_ok"].get(name)
-    now = time.time()
-    enabled = not preview and os.environ.get("AGENT_CAST_QUOTA_CACHE") != "0"
-    if enabled and isinstance(cached, dict) and cached.get("key") == key:
-        at = cached.get("at")
-        if isinstance(at, (int, float)) and 0 <= now - at < 60:
-            say(f"{name} 额度缓存命中（{now - at:.1f} 秒前）")
-            return set()
     try:
         result = subprocess.run(_normalize_launch_cmd(cmd), env=environment(member), stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
@@ -836,26 +823,15 @@ def exhausted_pools(member: MemberConfig, name: str, pools: set[str], state: Run
         say("未读到额度，沿用本地冷却记录。")
         return set()
     available = {}
-    windows: dict[str, set[str]] = {}
     if not result.returncode:
         for line in _strip_ansi(result.stdout).splitlines():
             fields = line.split("\t")
             if len(fields) >= 3 and "remaining" in fields[1].lower() and re.fullmatch(r"\d+(?:\.\d+)?%", fields[2].strip()):
                 pool = fields[0].strip()
-                windows.setdefault(pool, set()).add(fields[1].strip().lower())
                 available[pool] = min(available.get(pool, 100), float(fields[2].strip()[:-1]))
     if not available:
         check_agy_access(result.stderr + "\n" + result.stdout)
         say("未读到额度，沿用本地冷却记录。")
-    required = {"weekly limit remaining", "five hour limit remaining"}
-    if enabled and all(0 < available.get(p, 0) <= 100 and required <= windows[p] for p in pools):
-        # Never hold the state lock during network I/O or undo a concurrent failure.
-        with state_lock():
-            latest = load_state()
-            if not any(f.get("at", 0) >= now for k, f in latest["failed"].items()
-                       if k == name or k.startswith(name + "/quota/")):
-                latest["quota_ok"][name] = {"key": key, "at": now}
-                save_state(latest)
     return {pool for pool, percent in available.items() if percent == 0}
 
 
@@ -879,7 +855,8 @@ def available_routes(config: Config, scene: SceneSpec, name: str, level: str, on
     member = config["members"][name]
     if not pools or member["kind"] != "agy":
         return [(options_list[0], "")]
-    empty = exhausted_pools(member, name, set(pools.values()), state, preview)
+    preflight = preview or os.environ.get("AGENT_CAST_QUOTA_PREFLIGHT") == "1"
+    empty = exhausted_pools(member) if preflight else set()
     choices = []
     seen = set()
     prefixes = sorted(pools, key=len, reverse=True)
@@ -1977,7 +1954,7 @@ def show(args: list[str]) -> None:
             )
     if config.get("routing"):
         print("- 已开启动态选择。主控按任务传 --complexity simple|normal|complex 和 --risk low|normal|high。"
-              "下列是场景基线，实际选择会考虑额度。可加 --dry-run 预览。")
+              "下列是场景基线，默认跳过冷却中的额度池。可加 --dry-run 实时查额度并预览。")
     if enabled := config.get("routing", {}).get("checkpoints"):
         print(f"- 复杂或高风险任务的首轮检查点适用场景为 {', '.join(enabled)}。短报后主控用 proceed 继续或纠偏，用 stop 终止。")
     for ticket, record in load_state()["checkpoints"].items():

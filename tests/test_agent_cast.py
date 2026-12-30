@@ -893,7 +893,7 @@ else:
             }
         })
         self.calls = self.root / "calls"
-        self.env = {"CALLS":str(self.calls)}
+        self.env = {"CALLS":str(self.calls), "AGENT_CAST_QUOTA_PREFLIGHT":"0"}
 
     def test_routing_task_levels_precedence_and_preview(self):
         self.configure_routes()
@@ -925,47 +925,25 @@ else:
         self.assertIn("b-pro-xhigh False",r.stdout)
         self.assertIn("深度 xhigh",r.stderr)
 
-    def test_quota_cache_expiry_failure_and_timing(self):
+    def test_dispatch_skips_usage_and_preview_checks_it(self):
         self.configure_routes()
-        self.env["USAGE"] = "\n".join(f"{pool}\t{window} Limit Remaining\t50%\t"
-                                      for pool in "AB" for window in ("Weekly", "Five Hour"))
-        args = ("run","work",str(self.repo),"task")
-        usage = Path(str(self.calls)+".usage")
-        for n in range(2):
-            r = self.run_cast(*args,extra_env=self.env)
-            self.assertEqual(r.returncode,0,r.stderr)
-            self.assertEqual("缓存命中" in r.stderr, bool(n))
-            for stage in ("额度查询","目录快照","协作者执行","本轮总计"):
-                self.assertIn(stage+"耗时",r.stderr)
-        self.assertEqual(usage.read_text(),"1")
-        path = self.cfg.parent/"state.json"
-        state = json.loads(path.read_text())
-        state["quota_ok"]["g"]["at"] -= 61
-        path.write_text(json.dumps(state))
-        self.assertEqual(self.run_cast(*args,extra_env=self.env).returncode,0)
-        self.assertEqual(usage.read_text(),"11")
-        self.env["ERROR"] = "quota exceeded"
-        r = self.run_cast(*args,extra_env=self.env)
-        self.assertEqual(r.returncode,2,r.stderr)
-        self.assertNotIn("g",json.loads(path.read_text())["quota_ok"])
-        self.assertEqual(self.run_cast(*args,extra_env=self.env).returncode,0)
-        self.assertEqual(usage.read_text(),"111")
-
-    def test_quota_cache_skips_incomplete_preview_and_disabled(self):
-        self.configure_routes()
-        args = ("run","work",str(self.repo),"task")
-        for _ in range(2):
-            self.assertEqual(self.run_cast(*args,extra_env=self.env).returncode,0)
-        self.env["USAGE"] = "\n".join(f"{pool}\t{window} Limit Remaining\t50%\t"
-                                      for pool in "AB" for window in ("Weekly", "Five Hour"))
-        self.assertEqual(self.run_cast(*args,"--dry-run",extra_env=self.env).returncode,0)
-        self.assertEqual(self.run_cast(*args,extra_env=self.env).returncode,0)
-        self.env["AGENT_CAST_QUOTA_CACHE"] = "0"
-        self.assertEqual(self.run_cast(*args,extra_env=self.env).returncode,0)
-        self.assertEqual(Path(str(self.calls)+".usage").read_text(),"11111")
+        self.env["AGENT_CAST_QUOTA_PREFLIGHT"] = "0"
+        args = ("run", "work", str(self.repo), "task")
+        usage = Path(str(self.calls) + ".usage")
+        r = self.run_cast(*args, extra_env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(usage.exists())
+        for stage in ("目录快照", "协作者执行", "本轮总计"):
+            self.assertIn(stage + "耗时", r.stderr)
+        r = self.run_cast(*args, "--dry-run", extra_env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("额度查询耗时", r.stderr)
+        self.assertEqual(usage.read_text(), "1")
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1)
 
     def test_usage_any_exhausted_window_skips_pool_and_keeps_pins(self):
         self.configure_routes()
+        self.env["AGENT_CAST_QUOTA_PREFLIGHT"] = "1"
         self.env["USAGE"] = "A\tWeekly Limit Remaining\t87%\t\nA\tFive Hour Limit Remaining\t0%\t\nB\tWeekly Limit Remaining\t50%\t"
         r = self.run_cast("run","work",str(self.repo),"task",extra_env=self.env)
         self.assertEqual(r.returncode,0,r.stderr)
@@ -989,6 +967,8 @@ else:
         r = self.run_cast("run","work",str(self.repo),"task",extra_env=self.env)
         self.assertEqual(r.returncode,0,r.stderr)
         self.assertEqual(self.calls.read_text().splitlines()[-1],"b-pro-high")
+
+        self.assertFalse(Path(str(self.calls) + ".usage").exists())
 
     def test_no_quota_replay_when_writing_or_execution_allowed(self):
         for scene in ("work", "ask"):
@@ -1031,6 +1011,7 @@ else:
 
     def test_usage_auth_denied_never_runs_task(self):
         self.configure_routes()
+        self.env["AGENT_CAST_QUOTA_PREFLIGHT"] = "1"
         for error in ("Login required", "401 Unauthorized", "PERMISSION_DENIED", "account suspended"):
             (self.cfg.parent/"state.json").unlink(missing_ok=True)
             self.env["USAGE"] = error
@@ -1094,6 +1075,7 @@ else:
 
     def test_long_stderr_and_preflight_with_login_banner(self):
         self.configure_routes()
+        self.env["AGENT_CAST_QUOTA_PREFLIGHT"] = "1"
         self.env.update(ERROR="longstderr",USAGE="authenticated login\nA\tWeekly Remaining\t90%\t")
         r = self.run_cast("run","review",str(self.repo),"task",extra_env=self.env)
         self.assertEqual(r.returncode,0,r.stderr)
@@ -1101,6 +1083,7 @@ else:
 
     def test_preflight_denial_cools_member_except_on_preview(self):
         self.configure_routes()
+        self.env["AGENT_CAST_QUOTA_PREFLIGHT"] = "1"
         self.env["USAGE"]="PERMISSION_DENIED"
         args = ["run","review",str(self.repo),"task"]
         r = self.run_cast(*args,"--dry-run",extra_env=self.env)
@@ -1114,6 +1097,7 @@ else:
 
     def test_longest_pool_prefix_and_resume_rejects_unsupported_upgrade(self):
         self.configure_routes()
+        self.env["AGENT_CAST_QUOTA_PREFLIGHT"] = "1"
         cfg=json.loads(self.cfg.read_text())
         cfg["routing"]["members"]["g"]["pools"]["a-main"]="C"
         self.write_config(cfg)
