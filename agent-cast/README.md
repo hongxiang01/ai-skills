@@ -19,6 +19,20 @@
 
 无论你主力用的是 Claude Code、Codex 还是 Antigravity，电脑上装的其他工具都能随时叫来配合。国产工具（Kimi Code、通义千问、DeepSeek Harness、ZCode、MiniMax、CodeBuddy）和开源工具（OpenCode、Hermes、OpenClaw、pi）也一样支持。哪怕电脑上只装了一个工具，它也会另开一段全新对话换个视角再查一遍。
 
+## 在 Alma 统筹模式派活
+
+已开启统筹时，普通开发任务可以显式交给本机 Herdr。先在仓库根目录执行下面的示例，按实际任务替换目录和描述。
+
+```bash
+python3 agent-cast/cast.py run work /path/to/repo "补充边界用例并运行测试" --complexity normal --risk low --worktree --alma
+```
+
+脚本按原策略选择助手、模型和深度，在独立 Git 工作树中启动新会话。使用 Herdr 自己的助手配置，仅支持原生 Codex、Claude 和 AGY。不会自动开启统筹，也不会接管已有的空闲会话。省略 `--alma` 仍走原调用流程。
+
+退出码 0 只表示已派发。主控按返回编号执行 `alma lead wait N`，用 `alma lead read N` 核对结果。同一任务继续时用 `alma lead send N --file -` 从标准输入追加指令，保持原模型和工作目录。若没收到回执，先用 `alma lead status` 确认执行状态，避免重复派发。
+
+后续由 Alma 跟踪，脚本不会自动记录执行失败冷却或做结束快照。主控须核对独立目录的 HEAD、相对输出基线的差异和未跟踪文件，重跑验证后再合回和清理。复杂、高风险、只读、检查点以及原生 CLI 续聊任务继续用原入口。
+
 ## 查看派发耗时
 
 `run` 和 `proceed` 在标准错误中显示本轮总耗时，以及实际执行的额度查询、目录快照和协作者调用耗时。协作者调用包含启动、推理和工具执行。

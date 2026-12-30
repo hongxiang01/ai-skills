@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -787,6 +788,63 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(self.cfg.read_text(encoding="utf-8"))["members"]["claude-glm"]["family"], "zhipu")
         self.assertEqual(self.run_cast("member", "x", "claude", sys.executable, "--family", "Bad Name").returncode, 1)
+
+    def test_alma_dispatch_ack_and_uncertain_delivery(self):
+        wt = dict(path="project", folder="project/sub", branch="cast/work", base="abc")
+        with patch.object(cast.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()) as out:
+            run.return_value = subprocess.CompletedProcess([], 0, "Started #12 agent-cast work — Codex (herdr:x)")
+            cast.alma_dispatch(wt, "codex", "m", "high", "中文任务")
+            self.assertEqual(run.call_args.args[0], ["alma", "lead", "spawn", "--agent", "codex",
+                             "--cwd", "project/sub", "--new-workspace", "--model", "m", "--effort", "high",
+                             "agent-cast work", "--file", "-"])
+            self.assertEqual(run.call_args.kwargs["input"], "中文任务")
+            self.assertIn("alma lead wait 12", out.getvalue())
+            self.assertIn("alma lead send 12", out.getvalue())
+            for response in (subprocess.CompletedProcess([], 0, "unknown"), subprocess.TimeoutExpired("alma", 30)):
+                run.reset_mock()
+                run.side_effect = [response]
+                with self.assertRaisesRegex(cast.Fail, "勿重派"):
+                    cast.alma_dispatch(wt, "agy", "a-high", "high", "task")
+                run.assert_called_once()
+                self.assertNotIn("--effort", run.call_args.args[0])
+
+    def test_alma_work_only_and_no_duplicate_dispatch(self):
+        self.write_config({"members": {"w": {"kind": "claude", "cmd": ["claude"]}},
+                           "tested": {}, "scenes": {}})
+        args = ["work", str(self.repo), "任务", "--to", "w", "--worktree", "--alma"]
+        wt = dict(path="project", folder="project/sub", branch="cast/work", base="abc")
+        with patch.dict(os.environ, {"AGENT_CAST_CONFIG": str(self.cfg)}), \
+             patch.object(cast, "open_worktree", return_value=wt) as create, \
+             patch.object(cast, "alma_dispatch") as dispatch, patch.object(cast, "call") as direct, \
+             patch.object(cast, "drop_worktree") as drop, patch.object(cast, "require_lead") as lead:
+            for bad in (args + ["--checkpoint", "on"], args + ["--risk", "high"],
+                        args + ["--complexity", "complex"], ["review"] + args[1:], args[:-2] + ["--alma"]):
+                with self.assertRaises(cast.Fail):
+                    cast.run(bad)
+            cast.run(args + ["--dry-run"])
+            lead.assert_not_called()
+            lead.side_effect = cast.Fail("inactive", 1)
+            with self.assertRaisesRegex(cast.Fail, "inactive"):
+                cast.run(args.copy())
+            create.assert_not_called()
+            lead.side_effect = None
+            dispatch.side_effect = cast.Fail("unknown", 2)
+            with self.assertRaisesRegex(cast.Fail, "unknown"):
+                cast.run(args.copy())
+            dispatch.assert_called_once()
+            self.assertIn("project/sub", dispatch.call_args.args[-1])
+            self.assertIn("任务", dispatch.call_args.args[-1])
+            direct.assert_not_called()
+            drop.assert_not_called()
+
+    def test_alma_requires_active_lead(self):
+        with patch.object(cast.subprocess, "run") as run:
+            for raw in ("{}", "bad", '{"lead":{"active":false}}'):
+                run.return_value = subprocess.CompletedProcess([], 0, raw)
+                with self.assertRaises(cast.Fail):
+                    cast.require_lead()
+            run.return_value = subprocess.CompletedProcess([], 0, '{"lead":{"active":true}}')
+            cast.require_lead()
 
     def test_work_in_worktree_carries_lead_changes_and_reports_only_its_own(self) -> None:
         self.write_config({

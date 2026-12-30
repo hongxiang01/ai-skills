@@ -10,13 +10,14 @@
   cast.py member <名字> <接入方式> <启动命令...>  手动添加一个成员（接入方式：codex | claude | agy | zcode | openclaw | acp）
           [--model M] [--effort E] [--env-file F] [--family 厂商]（启动命令自带同名参数时，前面加 -- 隔开）
   cast.py run <场景> <目录> <任务，或写着任务的文件> [--to <成员>] [--me <成员>] [--resume <会话 ID>]
-          [--complexity simple|normal|complex] [--risk low|normal|high] [--dry-run]
+          [--complexity simple|normal|complex] [--risk low|normal|high] [--dry-run] [--alma]
           [--checkpoint auto|on|off] [--diff <基线|HEAD>] [--model M] [--effort E] [--allow-dirty] [--force] [--worktree]
   cast.py proceed <检查点> [纠偏指令]           在同一会话继续，不重发原任务
   cast.py stop <检查点>                        放弃这次派发，保留现场
 
 启用检查点的首次 run 只返回短报和检查点编号。常规 run 先打印对方的最终回答，再打印后续处理提示，最后一行是会话 ID；进度写进日志文件，路径输出到标准错误。
-退出码：0 完成；1 调用参数有误，或被护栏拦下（目录不干净、轮数用完）；2 没拿到回答，或该成员刚失败过、未通过测试；
+--alma 仅用于 work --worktree，返回统筹任务编号后由主控等待和验收。
+退出码：0 完成或已交给统筹；1 调用参数有误，或被护栏拦下（目录不干净、轮数用完）；2 没拿到回答，或该成员刚失败过、未通过测试；
 3 执行完发现护栏被触发（先看它改了什么，再决定结果能不能用）；4 还没初始化；5 在被派出的子助手里调用。
 
 场景是带配置的 Markdown 文件（scenes/*.md，自定义的放 ~/.config/agent-cast/scenes/）。成员是一条启动命令，不是固定模型：
@@ -144,7 +145,7 @@ class CallResult(TypedDict, total=False):
     info: dict[str, list[Any]]
 
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONFIG = os.environ.get("AGENT_CAST_CONFIG") or os.path.expanduser("~/.config/agent-cast/config.json")
 MARK = "AGENT_CAST_ACTIVE"  # set for every dispatched agent, so one that finds this skill can't dispatch again
@@ -2240,14 +2241,47 @@ def checkpoint_action(args: list[str], stop: bool = False) -> None:
         ticket=ticket, pending=record, correction=correction)
 
 
+def alma_dispatch(wt: Worktree, agent: str, model: str, effort: str, prompt: str) -> None:
+    # A failed acknowledgement can still mean a live worker. Never replay or remove its checkout.
+    cmd = ["alma", "lead", "spawn", "--agent", agent, "--cwd", wt["folder"], "--new-workspace"]
+    if model:
+        cmd += ["--model", agy_model(model, effort) if agent == "agy" else model]
+    if effort and not (agent == "agy" and AGY_SUFFIX.search(model)):
+        cmd += ["--effort", effort]
+    say(f"独立目录 {wt['path']}，基线 {wt['base']}。中断后先查 alma lead status，勿重复派发或清理。")
+    try:
+        result = subprocess.run(cmd + ["agent-cast work", "--file", "-"], input=prompt,
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise Fail("未确认 Alma 是否接单，请查 alma lead status，勿重派。", 2) from err
+    match = re.search(r"^Started #([1-9][0-9]*) ", result.stdout, re.M)
+    if result.returncode or not match:
+        raise Fail("未确认 Alma 是否接单，请查 alma lead status，勿重派。", 2)
+    n = match[1]
+    print(f"已派发，尚未完成。用 alma lead wait {n} 等待，alma lead read {n} 核对结果。")
+    print(f"同一任务追加指令用 alma lead send {n} --file -。")
+    print(f"独立目录 {wt['path']}，分支 {wt['branch']}，基线 {wt['base']}。检查提交、差异及新文件并重跑验证后再合入。")
+
+
+def require_lead() -> None:
+    try:
+        result = subprocess.run(["alma", "lead", "status", "--json"], capture_output=True,
+                                encoding="utf-8", errors="replace", timeout=5, check=True)
+        if json.loads(result.stdout)["lead"]["active"] is True:
+            return
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        pass
+    raise Fail("未检测到已开启的 Alma 统筹会话，未派发。去掉 --alma 可使用原调用方式。", 1)
+
+
 @timed("本轮总计")
 def run(args: list[str], *, ticket: str = "", pending: Optional[dict[str, Any]] = None, correction: str = "") -> None:
-    switched = flags(args, "--allow-dirty", "--force", "--worktree", "--dry-run")
+    switched = flags(args, "--allow-dirty", "--force", "--worktree", "--dry-run", "--alma")
     extra = options(args, "--resume", "--to", "--me", "--diff", "--model", "--effort", "--complexity", "--risk", "--checkpoint")
     if len(args) != 3 or not os.path.isdir(args[1]) or not args[2].strip():
         raise Fail(
             "用法：run <场景> <目录> <任务，或写着任务的文件> [--to <成员>] [--me <你自己的成员名>] "
-            "[--checkpoint auto|on|off] [--complexity simple|normal|complex] [--risk low|normal|high] [--dry-run] "
+            "[--checkpoint auto|on|off] [--complexity simple|normal|complex] [--risk low|normal|high] [--dry-run] [--alma] "
             "[--resume <会话 ID>] [--diff <基线|HEAD>] [--model M] [--effort E] [--allow-dirty] [--force]",
             1,
         )
@@ -2390,8 +2424,22 @@ def run(args: list[str], *, ticket: str = "", pending: Optional[dict[str, Any]] 
         raise Fail(f"{name} 不支持续聊，无法执行检查点。", 1)
     if pending and (model, effort, firm) != (pending["model"], pending["effort"], pending["firm"]):
         raise Fail("检查点的模型或深度已变化，停止续聊。", 1)
+    if "alma" in switched:
+        member = config["members"][name]
+        if (scene["id"] != "work" or not scene["write"] or "worktree" not in switched
+                or checkpoint or resume or level in ("complex", "critical") or "diff" in extra):
+            raise Fail("--alma 仅支持普通 work --worktree 首轮。复杂任务、检查点、评审和续聊请用原路径。", 1)
+        if member["kind"] not in ("codex", "claude", "agy") or member.get("env_file") or len(member["cmd"]) != 1:
+            raise Fail("Alma 仅支持原生 Codex、Claude、AGY，不能传递自定义环境或启动参数。", 1)
+        if "dry_run" not in switched:
+            require_lead()
+            wt = open_worktree(folder, scene["id"])
+            alma_dispatch(wt, member["kind"], model, effort, compose_prompt(scene, wt["folder"], task))
+            return
     if "dry_run" in switched:
         preview: dict[str, Any] = {"level": level, "member": name, "model": model, "effort": effort}
+        if "alma" in switched:
+            preview["backend"] = "alma"
         if checkpoint:
             preview["checkpoint"] = True
         print(json.dumps(preview, ensure_ascii=False))
