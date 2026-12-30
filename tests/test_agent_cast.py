@@ -860,6 +860,8 @@ class CliIntegrationTests(unittest.TestCase):
 import json, os, sys
 args = sys.argv[1:]
 if args == ["usage"]:
+    with open(os.environ["CALLS"]+".usage","a") as f:
+        f.write("1")
     print(os.environ.get("USAGE", "A\tWeekly Limit Remaining\t99%\t\nB\tDaily Limit Remaining\t50%\t"))
     sys.exit(0)
 model = args[args.index("--model")+1]
@@ -922,6 +924,45 @@ else:
         self.assertEqual(r.returncode,0,r.stderr)
         self.assertIn("b-pro-xhigh False",r.stdout)
         self.assertIn("深度 xhigh",r.stderr)
+
+    def test_quota_cache_expiry_failure_and_timing(self):
+        self.configure_routes()
+        self.env["USAGE"] = "\n".join(f"{pool}\t{window} Limit Remaining\t50%\t"
+                                      for pool in "AB" for window in ("Weekly", "Five Hour"))
+        args = ("run","work",str(self.repo),"task")
+        usage = Path(str(self.calls)+".usage")
+        for n in range(2):
+            r = self.run_cast(*args,extra_env=self.env)
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertEqual("缓存命中" in r.stderr, bool(n))
+            for stage in ("额度查询","目录快照","协作者执行","本轮总计"):
+                self.assertIn(stage+"耗时",r.stderr)
+        self.assertEqual(usage.read_text(),"1")
+        path = self.cfg.parent/"state.json"
+        state = json.loads(path.read_text())
+        state["quota_ok"]["g"]["at"] -= 61
+        path.write_text(json.dumps(state))
+        self.assertEqual(self.run_cast(*args,extra_env=self.env).returncode,0)
+        self.assertEqual(usage.read_text(),"11")
+        self.env["ERROR"] = "quota exceeded"
+        r = self.run_cast(*args,extra_env=self.env)
+        self.assertEqual(r.returncode,2,r.stderr)
+        self.assertNotIn("g",json.loads(path.read_text())["quota_ok"])
+        self.assertEqual(self.run_cast(*args,extra_env=self.env).returncode,0)
+        self.assertEqual(usage.read_text(),"111")
+
+    def test_quota_cache_skips_incomplete_preview_and_disabled(self):
+        self.configure_routes()
+        args = ("run","work",str(self.repo),"task")
+        for _ in range(2):
+            self.assertEqual(self.run_cast(*args,extra_env=self.env).returncode,0)
+        self.env["USAGE"] = "\n".join(f"{pool}\t{window} Limit Remaining\t50%\t"
+                                      for pool in "AB" for window in ("Weekly", "Five Hour"))
+        self.assertEqual(self.run_cast(*args,"--dry-run",extra_env=self.env).returncode,0)
+        self.assertEqual(self.run_cast(*args,extra_env=self.env).returncode,0)
+        self.env["AGENT_CAST_QUOTA_CACHE"] = "0"
+        self.assertEqual(self.run_cast(*args,extra_env=self.env).returncode,0)
+        self.assertEqual(Path(str(self.calls)+".usage").read_text(),"11111")
 
     def test_usage_any_exhausted_window_skips_pool_and_keeps_pins(self):
         self.configure_routes()

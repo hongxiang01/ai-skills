@@ -19,6 +19,12 @@
 
 无论你主力用的是 Claude Code、Codex 还是 Antigravity，电脑上装的其他工具都能随时叫来配合。国产工具（Kimi Code、通义千问、DeepSeek Harness、ZCode、MiniMax、CodeBuddy）和开源工具（OpenCode、Hermes、OpenClaw、pi）也一样支持。哪怕电脑上只装了一个工具，它也会另开一段全新对话换个视角再查一遍。
 
+## 查看派发耗时
+
+`run` 和 `proceed` 在标准错误中显示本轮总耗时，以及实际执行的额度查询、目录快照和协作者调用耗时。协作者调用包含启动、推理和工具执行。
+
+配置了额度池的 Antigravity 在每个池的周额度和五小时额度都大于零时，从查询开始计时，60 秒内复用结果。成员失败或额度池进入冷却时清除缓存。短时间内其他会话用完额度，下一次调用仍可能遇到限额。切换账号或需要实时检查时可设置环境变量 `AGENT_CAST_QUOTA_CACHE=0`。`--dry-run` 始终实时查询，不写缓存。
+
 ## 安装
 
 直接对你正在用的 AI 助手说这句话就行（打不开链接的话，也可以去 [Releases](https://github.com/KKKKhazix/khazix-skills/releases) 下载 `agent-cast` 独立包交给它）：

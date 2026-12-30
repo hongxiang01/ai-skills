@@ -112,6 +112,7 @@ class Config(OptionalConfig):
 
 
 class RuntimeState(TypedDict):
+    quota_ok: dict[str, dict[str, Any]]
     checkpoints: dict[str, dict[str, Any]]
     selections: dict[str, dict[str, str]]
     rounds: dict[str, int]
@@ -144,7 +145,7 @@ class CallResult(TypedDict, total=False):
     info: dict[str, list[Any]]
 
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONFIG = os.environ.get("AGENT_CAST_CONFIG") or os.path.expanduser("~/.config/agent-cast/config.json")
 MARK = "AGENT_CAST_ACTIVE"  # set for every dispatched agent, so one that finds this skill can't dispatch again
@@ -274,6 +275,7 @@ def load_state() -> RuntimeState:
                 raw = json.load(f)
             if isinstance(raw, dict):
                 return {
+                    "quota_ok": dict(raw.get("quota_ok") or {}),
                     "rounds": dict(raw.get("rounds") or {}),
                     "checkpoints": dict(raw.get("checkpoints") or {}),
                     "selections": dict(raw.get("selections") or {}),
@@ -281,7 +283,7 @@ def load_state() -> RuntimeState:
                 }
         except (OSError, ValueError):
             pass
-    return {"rounds": {}, "failed": {}, "selections": {}, "checkpoints": {}}
+    return {"quota_ok": {}, "rounds": {}, "failed": {}, "selections": {}, "checkpoints": {}}
 
 
 def save_state(state: RuntimeState) -> None:
@@ -293,6 +295,7 @@ def note_failure(name: str, why: str) -> None:
     as it is on disk now, not onto the copy this run read when it started, or the later one wipes the earlier one's."""
     with state_lock():
         state = load_state()
+        state["quota_ok"].pop(name.split("/quota/", 1)[0], None)
         state["failed"][name] = {"at": time.time(), "why": why[:200]}
         save_state(state)
 
@@ -803,9 +806,29 @@ def route_options(config: Config, scene: SceneSpec, name: str, level: str, once:
     return options_list
 
 
-def exhausted_pools(member: MemberConfig) -> set[str]:
+@contextlib.contextmanager
+def timed(stage: str) -> Iterator[None]:
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        say(f"{stage}耗时 {time.perf_counter() - start:.3f}s")
+
+
+@timed("额度查询")
+def exhausted_pools(member: MemberConfig, name: str, pools: set[str], state: RuntimeState,
+                    preview: bool) -> set[str]:
     """Read only the official usage table. Any exhausted window blocks the shared pool."""
     cmd = [newest(member["cmd"][0]) or member["cmd"][0]] + member["cmd"][1:] + ["usage"]
+    key = hashlib.sha256(json.dumps([member, sorted(pools)], sort_keys=True).encode()).hexdigest()
+    cached = state["quota_ok"].get(name)
+    now = time.time()
+    enabled = not preview and os.environ.get("AGENT_CAST_QUOTA_CACHE") != "0"
+    if enabled and isinstance(cached, dict) and cached.get("key") == key:
+        at = cached.get("at")
+        if isinstance(at, (int, float)) and 0 <= now - at < 60:
+            say(f"{name} 额度缓存命中（{now - at:.1f} 秒前）")
+            return set()
     try:
         result = subprocess.run(_normalize_launch_cmd(cmd), env=environment(member), stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
@@ -813,15 +836,26 @@ def exhausted_pools(member: MemberConfig) -> set[str]:
         say("未读到额度，沿用本地冷却记录。")
         return set()
     available = {}
+    windows: dict[str, set[str]] = {}
     if not result.returncode:
         for line in _strip_ansi(result.stdout).splitlines():
             fields = line.split("\t")
             if len(fields) >= 3 and "remaining" in fields[1].lower() and re.fullmatch(r"\d+(?:\.\d+)?%", fields[2].strip()):
                 pool = fields[0].strip()
+                windows.setdefault(pool, set()).add(fields[1].strip().lower())
                 available[pool] = min(available.get(pool, 100), float(fields[2].strip()[:-1]))
     if not available:
         check_agy_access(result.stderr + "\n" + result.stdout)
         say("未读到额度，沿用本地冷却记录。")
+    required = {"weekly limit remaining", "five hour limit remaining"}
+    if enabled and all(0 < available.get(p, 0) <= 100 and required <= windows[p] for p in pools):
+        # Never hold the state lock during network I/O or undo a concurrent failure.
+        with state_lock():
+            latest = load_state()
+            if not any(f.get("at", 0) >= now for k, f in latest["failed"].items()
+                       if k == name or k.startswith(name + "/quota/")):
+                latest["quota_ok"][name] = {"key": key, "at": now}
+                save_state(latest)
     return {pool for pool, percent in available.items() if percent == 0}
 
 
@@ -838,14 +872,14 @@ def quota_error(error: Fail) -> bool:
 
 
 def available_routes(config: Config, scene: SceneSpec, name: str, level: str, once: dict[str, str],
-                     state: RuntimeState) -> list[tuple[dict[str, str], str]]:
+                     state: RuntimeState, preview: bool = False) -> list[tuple[dict[str, str], str]]:
     options_list = route_options(config, scene, name, level, once)
     policy = config.get("routing", {}).get("members", {}).get(name, {})
     pools = policy.get("pools", {})
     member = config["members"][name]
     if not pools or member["kind"] != "agy":
         return [(options_list[0], "")]
-    empty = exhausted_pools(member)
+    empty = exhausted_pools(member, name, set(pools.values()), state, preview)
     choices = []
     seen = set()
     prefixes = sorted(pools, key=len, reverse=True)
@@ -867,6 +901,7 @@ def available_routes(config: Config, scene: SceneSpec, name: str, level: str, on
 
 # ---------- what the folder looked like ----------
 
+@timed("目录快照")
 def snapshot(folder: str) -> tuple[str, dict[str, tuple[str, Optional[tuple[int, int]]]]]:
     """HEAD and every changed or untracked file's size and time; outside a repository, every file's."""
     root_dir = folder
@@ -1708,6 +1743,7 @@ def newest(path: str) -> Optional[str]:
     return expanded if _is_runnable_file(expanded) else None
 
 
+@timed("协作者执行")
 def call(
     config: Config,
     name: str,
@@ -2227,6 +2263,7 @@ def checkpoint_action(args: list[str], stop: bool = False) -> None:
         ticket=ticket, pending=record, correction=correction)
 
 
+@timed("本轮总计")
 def run(args: list[str], *, ticket: str = "", pending: Optional[dict[str, Any]] = None, correction: str = "") -> None:
     switched = flags(args, "--allow-dirty", "--force", "--worktree", "--dry-run")
     extra = options(args, "--resume", "--to", "--me", "--diff", "--model", "--effort", "--complexity", "--risk", "--checkpoint")
@@ -2357,7 +2394,7 @@ def run(args: list[str], *, ticket: str = "", pending: Optional[dict[str, Any]] 
         if candidate != name and time.time() - st["failed"].get(candidate, {}).get("at", 0) < cooldown:
             continue
         try:
-            choices = available_routes(config, scene, candidate, level, once, st)
+            choices = available_routes(config, scene, candidate, level, once, st, "dry_run" in switched)
         except Fail as err:
             if err.code == 2 and "dry_run" not in switched:
                 note_failure(candidate, str(err))
